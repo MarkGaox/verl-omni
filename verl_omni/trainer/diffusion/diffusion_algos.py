@@ -852,6 +852,177 @@ class DPOLoss(DiffusionLossFn):
         return DiffusionLossResult(loss=loss, metrics=metrics)
 
 
+def _normalize_nft_loss_mask(loss_mask: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Validate, detach, and expand a broadcastable NFT loss mask into FP64 target shape."""
+    if not isinstance(loss_mask, torch.Tensor):
+        raise TypeError(f"NFT loss_mask must be a torch.Tensor, got {type(loss_mask).__name__}.")
+    if loss_mask.is_complex():
+        raise TypeError("NFT loss_mask must be a real-valued or boolean tensor.")
+    loss_mask = loss_mask.detach()
+    if loss_mask.ndim != target.ndim or loss_mask.shape[0] != target.shape[0]:
+        raise ValueError(
+            f"NFT loss_mask shape {tuple(loss_mask.shape)} must match target ndim and batch size "
+            f"of {tuple(target.shape)}."
+        )
+    for dim in range(1, target.ndim):
+        if loss_mask.shape[dim] not in (1, target.shape[dim]):
+            raise ValueError(
+                f"NFT loss_mask shape {tuple(loss_mask.shape)} is not broadcastable to target "
+                f"shape {tuple(target.shape)} along dim {dim}."
+            )
+    if loss_mask.dtype == torch.bool:
+        mask_fp64 = loss_mask.to(device=target.device, dtype=torch.float64)
+    else:
+        if loss_mask.is_floating_point() and not bool(torch.isfinite(loss_mask).all()):
+            raise ValueError("NFT loss_mask must contain only finite values.")
+        if bool((loss_mask < 0).any()):
+            raise ValueError("NFT loss_mask must be non-negative.")
+        mask_fp64 = loss_mask.to(device=target.device, dtype=torch.float64)
+    return mask_fp64.expand_as(target)
+
+
+def _masked_sample_mean(
+    values: torch.Tensor,
+    m_acc: torch.Tensor,
+    safe_denom_1d: torch.Tensor,
+    reduce_dims: tuple[int, ...],
+    acc_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Compute per-sample masked mean in FP32/FP64 to prevent FP16/BF16 reduction overflow."""
+    numerator = (values.to(dtype=acc_dtype) * m_acc).sum(dim=reduce_dims)
+    return (numerator.double() / safe_denom_1d).to(dtype=acc_dtype)
+
+
+def _compute_masked_nft_terms(
+    *,
+    forward_prediction: torch.Tensor,
+    old_prediction: torch.Tensor,
+    ref_forward_prediction: torch.Tensor,
+    x0: torch.Tensor,
+    xt: torch.Tensor,
+    t_expanded: torch.Tensor,
+    reward_weight: torch.Tensor,
+    loss_mask: torch.Tensor,
+    beta: float,
+    adaptive_weight_min: float,
+    adv_clip_max: float,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    dict[str, torch.Tensor],
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    bool,
+    torch.dtype,
+]:
+    """Compute masked per-modality NFT policy/reference losses and masked diagnostics."""
+    batch_size = x0.shape[0]
+    reduce_dims = tuple(range(1, x0.ndim))
+    m_fp64 = _normalize_nft_loss_mask(loss_mask, x0)
+    denom_keepdim = m_fp64.sum(dim=reduce_dims, keepdim=True)
+    denom_1d = denom_keepdim.reshape(batch_size)
+    active = denom_1d > 0
+    has_active = bool(active.any())
+
+    positive_prediction = beta * forward_prediction + (1.0 - beta) * old_prediction
+    acc_dtype = torch.promote_types(
+        torch.promote_types(positive_prediction.dtype, x0.dtype),
+        torch.float32,
+    )
+
+    if not has_active:
+        zero_loss = (forward_prediction.to(dtype=acc_dtype) * 0.0).sum()
+        zero_scalar = zero_loss.detach()
+        details = {
+            "positive_loss": zero_scalar,
+            "negative_loss": zero_scalar,
+            "ref_kl_loss": zero_scalar,
+            "old_deviate": zero_scalar,
+            "reward_prob_mean": zero_scalar,
+        }
+        return zero_loss, zero_loss, details, m_fp64, torch.ones_like(denom_1d), active, False, acc_dtype
+
+    negative_prediction = (1.0 + beta) * old_prediction - beta * forward_prediction
+    positive_x0 = xt - t_expanded * positive_prediction
+    negative_x0 = xt - t_expanded * negative_prediction
+    acc_dtype = torch.promote_types(positive_x0.dtype, torch.float32)
+
+    safe_denom_keepdim = torch.where(denom_keepdim > 0, denom_keepdim, torch.ones_like(denom_keepdim))
+    safe_denom_1d = torch.where(active, denom_1d, torch.ones_like(denom_1d))
+
+    with torch.no_grad():
+        positive_weight = (
+            (torch.abs(positive_x0.double() - x0.double()) * m_fp64)
+            .sum(dim=reduce_dims, keepdim=True)
+            .div(safe_denom_keepdim)
+            .clamp_min(adaptive_weight_min)
+            .to(dtype=acc_dtype)
+        )
+        negative_weight = (
+            (torch.abs(negative_x0.double() - x0.double()) * m_fp64)
+            .sum(dim=reduce_dims, keepdim=True)
+            .div(safe_denom_keepdim)
+            .clamp_min(adaptive_weight_min)
+            .to(dtype=acc_dtype)
+        )
+
+    m_acc = m_fp64.to(dtype=acc_dtype)
+    x0_acc = x0.to(dtype=acc_dtype)
+    positive_loss = _masked_sample_mean(
+        (positive_x0.to(dtype=acc_dtype) - x0_acc).square() / positive_weight,
+        m_acc,
+        safe_denom_1d,
+        reduce_dims,
+        acc_dtype,
+    )
+    negative_loss = _masked_sample_mean(
+        (negative_x0.to(dtype=acc_dtype) - x0_acc).square() / negative_weight,
+        m_acc,
+        safe_denom_1d,
+        reduce_dims,
+        acc_dtype,
+    )
+    if positive_loss.shape != (batch_size,) or negative_loss.shape != (batch_size,):
+        raise RuntimeError(
+            f"Masked NFT per-sample loss shape mismatch: expected ({batch_size},), "
+            f"got {tuple(positive_loss.shape)} and {tuple(negative_loss.shape)}."
+        )
+
+    reward_weight_acc = reward_weight.to(dtype=acc_dtype)
+    policy_per_sample = reward_weight_acc * positive_loss / beta + (1.0 - reward_weight_acc) * negative_loss / beta
+    active_f = active.to(dtype=acc_dtype)
+    active_count = active_f.sum()
+    policy_loss = ((policy_per_sample * adv_clip_max) * active_f).sum() / active_count
+
+    fwd_acc = forward_prediction.to(dtype=acc_dtype)
+    ref_loss_per_sample = _masked_sample_mean(
+        (fwd_acc - ref_forward_prediction.to(dtype=acc_dtype)).square(),
+        m_acc,
+        safe_denom_1d,
+        reduce_dims,
+        acc_dtype,
+    )
+    ref_loss = (ref_loss_per_sample * active_f).sum() / active_count
+
+    with torch.no_grad():
+        old_dev_per_sample = _masked_sample_mean(
+            (fwd_acc - old_prediction.to(dtype=acc_dtype)).square(),
+            m_acc,
+            safe_denom_1d,
+            reduce_dims,
+            acc_dtype,
+        )
+        details = {
+            "positive_loss": ((positive_loss * active_f).sum() / active_count).detach(),
+            "negative_loss": ((negative_loss * active_f).sum() / active_count).detach(),
+            "ref_kl_loss": ref_loss.detach(),
+            "old_deviate": ((old_dev_per_sample * active_f).sum() / active_count).detach(),
+            "reward_prob_mean": ((reward_weight_acc * active_f).sum() / active_count).detach(),
+        }
+    return policy_loss, ref_loss, details, m_fp64, safe_denom_1d, active, True, acc_dtype
+
+
 @register_diffusion_loss("diffusion_nft")
 class DiffusionNFTLoss(DiffusionLossFn):
     """DiffusionNFT forward-process direct-preference objective."""
@@ -879,6 +1050,7 @@ class DiffusionNFTLoss(DiffusionLossFn):
         t_expanded: torch.Tensor,
         reward_prob: torch.Tensor,
         config: DiffusionActorConfig,
+        loss_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Compute the DiffusionNFT policy loss and auxiliary metrics.
 
@@ -904,6 +1076,69 @@ class DiffusionNFTLoss(DiffusionLossFn):
         reward_weight = reward_weight.to(device=x0.device, dtype=x0.dtype)
 
         reduce_dims = tuple(range(1, x0.ndim))
+        if loss_mask is not None:
+            policy_loss, ref_kl_loss, details, m_fp64, safe_denom_1d, active, has_active, acc_dtype = (
+                _compute_masked_nft_terms(
+                    forward_prediction=forward_prediction,
+                    old_prediction=old_prediction,
+                    ref_forward_prediction=ref_forward_prediction,
+                    x0=x0,
+                    xt=xt,
+                    t_expanded=t_expanded,
+                    reward_weight=reward_weight,
+                    loss_mask=loss_mask,
+                    beta=beta,
+                    adaptive_weight_min=loss_cfg.adaptive_weight_min,
+                    adv_clip_max=loss_cfg.adv_clip_max,
+                )
+            )
+            loss = policy_loss + loss_cfg.ref_kl_coef * ref_kl_loss
+            with torch.no_grad():
+                if has_active:
+                    m_acc = m_fp64.to(dtype=acc_dtype)
+                    active_f = active.to(dtype=acc_dtype)
+                    active_count = active_f.sum()
+                    x0_old = xt.to(dtype=acc_dtype) - t_expanded.to(dtype=acc_dtype) * old_prediction.to(
+                        dtype=acc_dtype
+                    )
+                    reward_weight_col = reward_weight.to(dtype=acc_dtype).view(-1, *([1] * (x0.ndim - 1)))
+                    contraction = (
+                        loss_cfg.adv_clip_max
+                        * beta
+                        * t_expanded.to(dtype=acc_dtype)
+                        * (forward_prediction.to(dtype=acc_dtype) - old_prediction.to(dtype=acc_dtype))
+                    )
+                    reward_term = loss_cfg.adv_clip_max * 2.0 * (reward_weight_col - 0.5) * (x0_old - x0.to(acc_dtype))
+                    contraction_per_sample = _masked_sample_mean(
+                        contraction.abs(), m_acc, safe_denom_1d, reduce_dims, acc_dtype
+                    )
+                    reward_term_per_sample = _masked_sample_mean(
+                        reward_term.abs(), m_acc, safe_denom_1d, reduce_dims, acc_dtype
+                    )
+                    contraction_scale = (contraction_per_sample * active_f).sum() / active_count
+                    reward_term_scale = (reward_term_per_sample * active_f).sum() / active_count
+                    log10_signal_ratio = torch.log10(reward_term_scale.double().clamp(min=1e-30)) - torch.log10(
+                        contraction_scale.double().clamp(min=1e-30)
+                    )
+                else:
+                    contraction_scale = details["positive_loss"]
+                    reward_term_scale = details["positive_loss"]
+                    log10_signal_ratio = details["positive_loss"]
+                metrics = {
+                    "actor/policy_loss": policy_loss.detach().item(),
+                    "actor/positive_loss": details["positive_loss"].item(),
+                    "actor/negative_loss": details["negative_loss"].item(),
+                    "actor/contraction_scale": contraction_scale.detach().item(),
+                    "actor/reward_term_scale": reward_term_scale.detach().item(),
+                    "actor/log10_signal_ratio": log10_signal_ratio.detach().item(),
+                    "actor/ref_kl_loss": ref_kl_loss.detach().item(),
+                    "actor/ref_kl_contribution": (loss_cfg.ref_kl_coef * ref_kl_loss).detach().item(),
+                    "actor/old_deviate": details["old_deviate"].item(),
+                    "actor/reward_prob_mean": details["reward_prob_mean"].item(),
+                    "actor/total_loss": loss.detach().item(),
+                }
+            return loss, metrics
+
         positive_prediction = beta * forward_prediction + (1.0 - beta) * old_prediction
         implicit_negative_prediction = (1.0 + beta) * old_prediction - beta * forward_prediction
 
@@ -967,6 +1202,9 @@ class DiffusionNFTLoss(DiffusionLossFn):
         model_output: dict[str, Any],
         data: TensorDict,
     ) -> DiffusionLossResult:
+        loss_mask = model_output.get("loss_mask")
+        if loss_mask is None and "loss_mask" in data:
+            loss_mask = data["loss_mask"]
         loss, metrics = self.compute_loss(
             forward_prediction=model_output["forward_prediction"],
             old_prediction=model_output["old_prediction"],
@@ -976,6 +1214,7 @@ class DiffusionNFTLoss(DiffusionLossFn):
             t_expanded=model_output["t_expanded"],
             reward_prob=data["reward_prob"],
             config=config,
+            loss_mask=loss_mask,
         )
         return DiffusionLossResult(loss=loss, metrics=metrics)
 
@@ -1154,6 +1393,7 @@ class OmniNFTLoss(DiffusionNFTLoss):
         t_expanded: torch.Tensor,
         reward_prob: torch.Tensor,
         config: DiffusionActorConfig,
+        loss_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Compute NFT policy loss and reference velocity MSE for one modality.
 
@@ -1169,6 +1409,22 @@ class OmniNFTLoss(DiffusionNFTLoss):
         if reward_weight.ndim > 1:
             reward_weight = reward_weight.flatten(1).mean(dim=1)
         reward_weight = reward_weight.to(device=x0.device, dtype=x0.dtype)
+
+        if loss_mask is not None:
+            policy_loss, ref_loss, details, _, _, _, _, _ = _compute_masked_nft_terms(
+                forward_prediction=forward_prediction,
+                old_prediction=old_prediction,
+                ref_forward_prediction=ref_forward_prediction,
+                x0=x0,
+                xt=xt,
+                t_expanded=t_expanded,
+                reward_weight=reward_weight,
+                loss_mask=loss_mask,
+                beta=beta,
+                adaptive_weight_min=loss_cfg.adaptive_weight_min,
+                adv_clip_max=loss_cfg.adv_clip_max,
+            )
+            return policy_loss, ref_loss, details
 
         reduce_dims = tuple(range(1, x0.ndim))
         positive_prediction = beta * forward_prediction + (1.0 - beta) * old_prediction
@@ -1223,6 +1479,8 @@ class OmniNFTLoss(DiffusionNFTLoss):
         audio_t_expanded: torch.Tensor,
         audio_reward_prob: torch.Tensor,
         config: DiffusionActorConfig,
+        video_loss_mask: torch.Tensor | None = None,
+        audio_loss_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Combine modality policy losses and reference MSEs with separate coefficients.
 
@@ -1237,6 +1495,7 @@ class OmniNFTLoss(DiffusionNFTLoss):
             t_expanded=video_t_expanded,
             reward_prob=video_reward_prob,
             config=config,
+            loss_mask=video_loss_mask,
         )
         audio_policy, audio_ref, audio_details = cls._compute_modality_loss(
             forward_prediction=audio_forward_prediction,
@@ -1247,6 +1506,7 @@ class OmniNFTLoss(DiffusionNFTLoss):
             t_expanded=audio_t_expanded,
             reward_prob=audio_reward_prob,
             config=config,
+            loss_mask=audio_loss_mask,
         )
         loss_cfg = config.diffusion_loss
         modality_weight_sum = max(loss_cfg.video_weight + loss_cfg.audio_weight, 1e-8)
@@ -1280,11 +1540,19 @@ class OmniNFTLoss(DiffusionNFTLoss):
                 "OmniNFT reward_prob must have shape [B, 2] with columns ordered as video, audio; "
                 f"got {tuple(reward_prob.shape)}."
             )
+        video_loss_mask = model_output.get("video_loss_mask")
+        if video_loss_mask is None and "video_loss_mask" in data:
+            video_loss_mask = data["video_loss_mask"]
+        audio_loss_mask = model_output.get("audio_loss_mask")
+        if audio_loss_mask is None and "audio_loss_mask" in data:
+            audio_loss_mask = data["audio_loss_mask"]
         loss, metrics = self.compute_loss(
             **{key: model_output[key] for key in self.required_model_output_keys},
             video_reward_prob=reward_prob[:, 0],
             audio_reward_prob=reward_prob[:, 1],
             config=config,
+            video_loss_mask=video_loss_mask,
+            audio_loss_mask=audio_loss_mask,
         )
         return DiffusionLossResult(loss=loss, metrics=metrics)
 
