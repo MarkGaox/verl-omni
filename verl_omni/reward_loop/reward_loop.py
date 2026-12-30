@@ -14,6 +14,7 @@
 import asyncio
 import copy
 import logging
+import math
 from collections.abc import Callable
 
 import numpy as np
@@ -562,25 +563,53 @@ class OmniRewardLoopManager(RewardLoopManager):
             merged_infos.append(result["reward_extra_info"])
 
         meta_info = {}
+        batch_tensors: dict[str, torch.Tensor] = {}
         if self._preserve_reward_components:
             reward_names = sorted(self.config.reward.reward_functions)
             if not reward_names or not merged_infos:
                 raise ValueError("Component rewards require non-empty reward functions and samples.")
-            try:
-                rm_scores = torch.tensor(
-                    [[info[f"reward/{name}"] for name in reward_names] for info in merged_infos],
-                    dtype=torch.float32,
-                )
-            except KeyError as exc:
-                raise ValueError(f"Missing required component reward: {exc}") from exc
-            if not torch.isfinite(rm_scores).all():
-                raise ValueError("Required component rewards must be finite before actor update.")
+            score_rows: list[list[float]] = []
+            valid_rows: list[list[bool]] = []
+            for info in merged_infos:
+                score_row: list[float] = []
+                valid_row: list[bool] = []
+                for name in reward_names:
+                    applicable = info.get(f"reward/{name}/applicable", True)
+                    if type(applicable) is not bool:
+                        raise ValueError(
+                            f"Component reward '{name}' applicability flag must be bool, got {applicable!r}."
+                        )
+                    if not applicable:
+                        score_row.append(0.0)
+                        valid_row.append(False)
+                        continue
+                    try:
+                        value = float(info[f"reward/{name}"])
+                    except KeyError as exc:
+                        raise ValueError(f"Missing required component reward: {exc}") from exc
+                    if not math.isfinite(value):
+                        raise ValueError("Required component rewards must be finite before actor update.")
+                    score_row.append(value)
+                    valid_row.append(True)
+                score_rows.append(score_row)
+                valid_rows.append(valid_row)
+            rm_scores = torch.tensor(score_rows, dtype=torch.float32)
+            batch_tensors["reward_valid_mask"] = torch.tensor(valid_rows, dtype=torch.bool)
             meta_info["reward_names"] = reward_names
         else:
             rm_scores = self.reward_manager_cls.assemble_rm_scores(data, merged_scores)
-        batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
+        batch_tensors["rm_scores"] = rm_scores
+        batch = TensorDict(batch_tensors, batch_size=len(data))
         reward_extra_keys = list(dict.fromkeys(key for info in merged_infos for key in info))
-        non_tensor_batch = {key: np.array([info.get(key) for info in merged_infos]) for key in reward_extra_keys}
+        non_tensor_batch = {
+            key: np.array(
+                [
+                    info.get(key, True) if key.startswith("reward/") and key.endswith("/applicable") else info.get(key)
+                    for info in merged_infos
+                ]
+            )
+            for key in reward_extra_keys
+        }
         return DataProto(
             batch=batch,
             non_tensor_batch=non_tensor_batch,
