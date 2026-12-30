@@ -199,21 +199,80 @@ def image_tensor_to_pil(image: torch.Tensor, alpha_background: tuple[int, int, i
     return result.convert("RGB")
 
 
-def video_reward_tensor(solution_image, extra_info: dict, fps: float) -> torch.Tensor:
-    """Select a named decoded video, checking its FPS against scorer configuration."""
-    if "media_artifacts" not in extra_info:
-        return solution_image
+def _is_bool_like(value: object) -> bool:
+    if isinstance(value, bool | np.bool_):
+        return True
+    if isinstance(value, np.ndarray) and value.dtype == np.bool_:
+        return True
+    return isinstance(value, torch.Tensor) and value.dtype == torch.bool
+
+
+def _validate_positive_fps(fps: object) -> float:
+    if _is_bool_like(fps):
+        raise ValueError(f"Video reward fps must be finite and positive, got {fps!r}.")
+    try:
+        numeric_fps = float(fps)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Video reward fps must be finite and positive, got {fps!r}.") from exc
+    if not math.isfinite(numeric_fps) or numeric_fps <= 0:
+        raise ValueError(f"Video reward fps must be finite and positive, got {fps!r}.")
+    return numeric_fps
+
+
+def resolve_video_reward_tensor(
+    solution_image: torch.Tensor,
+    extra_info: dict,
+    fps: float | str,
+) -> tuple[torch.Tensor, float]:
+    """Select a decoded video tensor and resolve its frame rate, supporting ``fps='auto'``."""
     from verl_omni.protocol.rollout_media import ArtifactContractError, select_artifact
 
+    artifacts = extra_info.get("media_artifacts")
+    if fps == "auto":
+        if artifacts is not None:
+            artifact = select_artifact(
+                artifacts,
+                name=extra_info.get("preview_artifact"),
+                modality="video",
+                representation="decoded",
+            )
+            artifact_fps = artifact.spec.fps
+            try:
+                resolved_fps = _validate_positive_fps(artifact_fps)
+            except ValueError as exc:
+                raise ArtifactContractError(
+                    f"Video reward fps='auto' requires positive preview FPS, got {artifact_fps!r}"
+                ) from exc
+            return visual_reward_frames(solution_image, extra_info), resolved_fps
+        fallback_fps = extra_info.get("fps")
+        try:
+            resolved_fps = _validate_positive_fps(fallback_fps)
+        except ValueError as exc:
+            raise ArtifactContractError(
+                f"Video reward fps='auto' requires decoded video artifact FPS or extra_info['fps'], "
+                f"got {fallback_fps!r}"
+            ) from exc
+        return solution_image, resolved_fps
+
+    numeric_fps = _validate_positive_fps(fps)
+    if artifacts is None:
+        return solution_image, numeric_fps
+
     artifact = select_artifact(
-        extra_info["media_artifacts"],
+        artifacts,
         name=extra_info.get("preview_artifact"),
         modality="video",
         representation="decoded",
     )
-    if artifact.spec.fps != fps:
+    if artifact.spec.fps != numeric_fps:
         raise ArtifactContractError(f"Video reward FPS={fps} conflicts with preview FPS={artifact.spec.fps}")
-    return visual_reward_frames(solution_image, extra_info)
+    return visual_reward_frames(solution_image, extra_info), numeric_fps
+
+
+def video_reward_tensor(solution_image: torch.Tensor, extra_info: dict, fps: float | str) -> torch.Tensor:
+    """Select a named decoded video, checking its FPS against scorer configuration."""
+    video, _ = resolve_video_reward_tensor(solution_image, extra_info, fps)
+    return video
 
 
 def video_tensor_to_pil_frames(video: torch.Tensor) -> list[Image.Image]:

@@ -890,7 +890,19 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     def _prepare_actor_batch(self, batch: DataProto, reward_tensor: torch.Tensor) -> DataProto:
         """Delegate algorithm-specific rollout-to-actor batch preparation."""
         reward_tensor = reward_tensor.squeeze(-1).float() if reward_tensor.ndim > 1 else reward_tensor.float()
-        return self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
+        injected_ema = "reward_valid_mask" in batch.batch and "reward_std_ema" not in batch.meta_info
+        if injected_ema:
+            if not hasattr(self, "_reward_std_ema"):
+                self._reward_std_ema: dict[str, float] = {}
+            batch.meta_info["reward_std_ema"] = self._reward_std_ema
+        try:
+            prepared = self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
+        finally:
+            if injected_ema:
+                batch.meta_info.pop("reward_std_ema", None)
+        if injected_ema and prepared is not None:
+            prepared.meta_info.pop("reward_std_ema", None)
+        return prepared
 
     @annotate_stage("ref_log_prob")
     def _compute_ref_noise_pred(self, data: DataProto) -> DataProto | None:
@@ -2431,8 +2443,9 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         """Append one batch of reward diagnostics, keeping every column length-aligned.
 
         Optional keys such as ``reward/ar/errors`` may appear in only some batches.
-        ``process_validation_metrics`` indexes every column by sample, so missing
-        keys are back-filled with ``None`` for prior rows and for the current batch.
+        ``process_validation_metrics`` indexes every column by sample, so absent
+        ``reward/*/applicable`` keys default to ``True`` and other missing keys
+        default to ``None`` for prior rows and for the current batch.
         """
         present: set[str] = set()
         prior_rows = max(0, len(reward_extra_infos_dict.get("reward", [])) - num_rows)
@@ -2441,13 +2454,15 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             if not isinstance(column, list):
                 column = [column]
             if key not in reward_extra_infos_dict:
-                reward_extra_infos_dict[key] = [None] * prior_rows
+                default_val = True if key.startswith("reward/") and key.endswith("/applicable") else None
+                reward_extra_infos_dict[key] = [default_val] * prior_rows
             reward_extra_infos_dict[key].extend(column)
             present.add(key)
         for key in reward_extra_infos_dict:
             if key == "reward" or key in present:
                 continue
-            reward_extra_infos_dict[key].extend([None] * num_rows)
+            default_val = True if key.startswith("reward/") and key.endswith("/applicable") else None
+            reward_extra_infos_dict[key].extend([default_val] * num_rows)
 
     def _maybe_log_ar_val_generations(self, inputs, previews, ar_inputs, ar_outputs, ar_scores):
         generations_to_log = self.config.trainer.log_val_generations

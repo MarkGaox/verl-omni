@@ -789,13 +789,7 @@ class BaseRayDiffusionTrainer(ABC):
             sample_scores.extend(scores)
 
             reward_extra_infos_dict["reward"].extend(scores)
-            for key, values in reward_extra_info.items():
-                if key not in reward_extra_infos_dict:
-                    reward_extra_infos_dict[key] = []
-                if isinstance(values, np.ndarray):
-                    reward_extra_infos_dict[key].extend(values.tolist())
-                else:
-                    reward_extra_infos_dict[key].extend(values if isinstance(values, list) else [values])
+            self._extend_aligned_reward_extra_infos(reward_extra_infos_dict, reward_extra_info, num_rows=len(scores))
 
             # collect num_turns of each prompt
             if "__num_turns__" in test_batch.non_tensor_batch:
@@ -837,6 +831,36 @@ class BaseRayDiffusionTrainer(ABC):
 
         data_sources = np.concatenate(data_source_lst, axis=0)
         return self._val_metrics_update(data_sources, sample_uids, reward_extra_infos_dict, sample_turns)
+
+    @staticmethod
+    def _extend_aligned_reward_extra_infos(
+        reward_extra_infos_dict: dict[str, list],
+        reward_extra_info: dict,
+        *,
+        num_rows: int,
+    ) -> None:
+        """Append one validation batch of reward diagnostics, padding absent keys safely.
+
+        Absent ``reward/*/applicable`` columns default to ``True`` so early-return
+        conditional scorers do not skew applicability means toward ``0.0``; all other
+        absent keys default to ``None``.
+        """
+        prior_rows = max(0, len(reward_extra_infos_dict.get("reward", [])) - num_rows)
+        present: set[str] = set()
+        for key, values in reward_extra_info.items():
+            column = values.tolist() if isinstance(values, np.ndarray) else values
+            if not isinstance(column, list):
+                column = [column]
+            if key not in reward_extra_infos_dict:
+                default_val = True if key.startswith("reward/") and key.endswith("/applicable") else None
+                reward_extra_infos_dict[key] = [default_val] * prior_rows
+            reward_extra_infos_dict[key].extend(column)
+            present.add(key)
+        for key in reward_extra_infos_dict:
+            if key == "reward" or key in present:
+                continue
+            default_val = True if key.startswith("reward/") and key.endswith("/applicable") else None
+            reward_extra_infos_dict[key].extend([default_val] * num_rows)
 
     def _val_metrics_update(
         self,
@@ -1736,7 +1760,19 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
     def _prepare_actor_batch(self, batch: DataProto, reward_tensor: torch.Tensor) -> DataProto:
         """Delegate algorithm-specific rollout-to-actor batch preparation."""
         reward_tensor = reward_tensor.squeeze(-1).float() if reward_tensor.ndim > 1 else reward_tensor.float()
-        return self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
+        injected_ema = "reward_valid_mask" in batch.batch and "reward_std_ema" not in batch.meta_info
+        if injected_ema:
+            if not hasattr(self, "_reward_std_ema"):
+                self._reward_std_ema: dict[str, float] = {}
+            batch.meta_info["reward_std_ema"] = self._reward_std_ema
+        try:
+            prepared = self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
+        finally:
+            if injected_ema:
+                batch.meta_info.pop("reward_std_ema", None)
+        if injected_ema and prepared is not None:
+            prepared.meta_info.pop("reward_std_ema", None)
+        return prepared
 
     def _update_old_policy(self) -> tuple[bool, float, Literal["none", "copy", "ema"]]:
         algo_cfg = self.config.algorithm
@@ -2331,13 +2367,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
             scores = reward_tensor.sum(-1).cpu().tolist()
             sample_scores.extend(scores)
             reward_extra_infos_dict["reward"].extend(scores)
-            for key, values in reward_extra_info.items():
-                if key not in reward_extra_infos_dict:
-                    reward_extra_infos_dict[key] = []
-                if isinstance(values, np.ndarray):
-                    reward_extra_infos_dict[key].extend(values.tolist())
-                else:
-                    reward_extra_infos_dict[key].extend(values if isinstance(values, list) else [values])
+            self._extend_aligned_reward_extra_infos(reward_extra_infos_dict, reward_extra_info, num_rows=len(scores))
 
             if "__num_turns__" in test_batch.non_tensor_batch:
                 sample_turns.append(test_batch.non_tensor_batch["__num_turns__"])
@@ -2356,13 +2386,9 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
             ar_scores = ar_reward_tensor.sum(-1).cpu().tolist()
             ar_sample_scores.extend(ar_scores)
             ar_reward_extra_infos_dict["reward"].extend(ar_scores)
-            for key, values in ar_reward_extra_info.items():
-                if key not in ar_reward_extra_infos_dict:
-                    ar_reward_extra_infos_dict[key] = []
-                if isinstance(values, np.ndarray):
-                    ar_reward_extra_infos_dict[key].extend(values.tolist())
-                else:
-                    ar_reward_extra_infos_dict[key].extend(values if isinstance(values, list) else [values])
+            self._extend_aligned_reward_extra_infos(
+                ar_reward_extra_infos_dict, ar_reward_extra_info, num_rows=len(ar_scores)
+            )
 
             if "__num_turns__" in ar_batch.non_tensor_batch:
                 ar_sample_turns.append(ar_batch.non_tensor_batch["__num_turns__"])

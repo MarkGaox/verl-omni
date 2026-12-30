@@ -454,9 +454,10 @@ class DiffusionAgentLoopWorker:
 
         # add reward_extra_info to non_tensor_batch
         reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
-        reward_extra_keys = sorted(set.intersection(*(set(info) for info in reward_extra_infos)))
+        reward_extra_keys = sorted({key for info in reward_extra_infos for key in info})
         for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+            default_val = True if key.startswith("reward/") and key.endswith("/applicable") else None
+            non_tensor_batch[key] = np.array([info.get(key, default_val) for info in reward_extra_infos])
 
         metrics = [input.metrics.model_dump() for input in inputs]
         # Collect extra fields from all inputs and convert them to np.ndarray
