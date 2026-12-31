@@ -22,7 +22,10 @@ def _read_config_attr(obj: Any, key: str, default: Any = None) -> Any:
     if obj is None:
         return default
     if isinstance(obj, Mapping):
-        return obj[key] if key in obj else default
+        try:
+            return obj[key]
+        except (KeyError, AttributeError):
+            return default
     return getattr(obj, key, default)
 
 

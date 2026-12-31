@@ -1393,3 +1393,108 @@ async def test_fps_validation_rejects_object_bool_arrays_and_non_string_auto():
 
     _, resolved = resolve_video_reward_tensor(frames, {"fps": np.array(24.0, dtype=object)}, "auto")
     assert resolved == pytest.approx(24.0)
+
+
+def test_routing_weight_norm_validation_handles_base_config_subclasses() -> None:
+    from verl.trainer.config.algorithm import AlgoConfig
+
+    from verl_omni.trainer.config.algorithm import OmniAlgoConfig
+    from verl_omni.utils.misc.config import validate_config, validate_routing_weight_norm
+    from verl_omni.workers.config.diffusion.actor import DiffusionActorConfig, DiffusionLossConfig
+    from verl_omni.workers.config.omni import OmniActorConfig
+
+    cfg_omni_default = SimpleNamespace(
+        algorithm=OmniAlgoConfig(),
+        trainer=SimpleNamespace(resume_mode="disable", total_training_steps=None),
+        actor_rollout_ref=SimpleNamespace(actor=SimpleNamespace()),
+    )
+    validate_config(cfg_omni_default)
+    assert validate_routing_weight_norm(cfg_omni_default) == "none"
+
+    cfg_algo_default = SimpleNamespace(
+        algorithm=AlgoConfig(),
+        actor_rollout_ref=SimpleNamespace(actor=SimpleNamespace()),
+    )
+    diffusion_algos.OmniNFTLoss.validate_trainer_config(cfg_algo_default)
+    assert validate_routing_weight_norm(cfg_algo_default) == "none"
+
+    omni_actor = OmniActorConfig(rollout_n=1, ppo_mini_batch_size=1, ppo_micro_batch_size_per_gpu=1)
+    cfg_omni_l2 = SimpleNamespace(
+        algorithm=DiffusionAlgoConfig(trainer_type="direct_preference", routing_weight_norm="l2"),
+        actor_rollout_ref=SimpleNamespace(actor=omni_actor),
+    )
+    with pytest.raises(ValueError, match="routing_weight_norm.*only supported by the omni_nft loss"):
+        validate_routing_weight_norm(cfg_omni_l2)
+
+    cfg_diffusion_l2 = SimpleNamespace(
+        algorithm=DiffusionAlgoConfig(trainer_type="direct_preference", routing_weight_norm="l2"),
+        actor_rollout_ref=SimpleNamespace(
+            actor=DiffusionActorConfig(
+                strategy="fsdp2",
+                rollout_n=1,
+                diffusion_loss=DiffusionLossConfig(loss_mode="omni_nft"),
+            )
+        ),
+    )
+    assert validate_routing_weight_norm(cfg_diffusion_l2) == "l2"
+    diffusion_algos.OmniNFTLoss.validate_trainer_config(cfg_diffusion_l2)
+
+    cfg_null_norm = OmegaConf.create({"algorithm": {"routing_weight_norm": None}})
+    with pytest.raises(ValueError, match="Invalid routing_weight_norm"):
+        validate_routing_weight_norm(cfg_null_norm)
+
+
+def test_omninft_validation_errors_do_not_mutate_std_ema() -> None:
+    from verl_omni.trainer.diffusion.ray_diffusion_trainer import DirectPreferenceRayTrainer
+    from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+
+    scores = torch.tensor([[0.0, 0.2], [0.0, 0.8], [1.0, 0.1], [3.0, 0.9]])
+    valid_mask = torch.tensor(
+        [[False, True], [False, True], [True, True], [True, True]],
+        dtype=torch.bool,
+    )
+    uid = ["p0", "p0", "p1", "p1"]
+    full_routing = {"rare": {"video": 1.0, "audio": 0.0}, "dense": {"video": 1.0, "audio": 1.0}}
+
+    for trainer_cls in (DirectPreferenceRayTrainer, PolicyGradientDiffusionTrainerV1Sync):
+        for initial_ema in ({}, {"rare": 2.5}):
+            trainer_short = object.__new__(trainer_cls)
+            trainer_short._loss_fn = diffusion_algos.get_diffusion_loss_fn("omni_nft")
+            trainer_short._reward_std_ema = dict(initial_ema)
+            trainer_short.config = _make_omni_nft_config(
+                {"rare": {"video": 1.0, "audio": 0.0}},
+                routing_weight_norm="l2",
+            )
+            short_batch = _make_omni_nft_batch(scores=scores, uid=uid, reward_names=["rare"], valid_mask=valid_mask)
+            with pytest.raises(ValueError, match="routing matrix must have shape"):
+                trainer_short._prepare_actor_batch(short_batch, scores)
+            assert trainer_short._reward_std_ema == initial_ema
+
+            trainer_bad_norm = object.__new__(trainer_cls)
+            trainer_bad_norm._loss_fn = diffusion_algos.get_diffusion_loss_fn("omni_nft")
+            trainer_bad_norm._reward_std_ema = dict(initial_ema)
+            trainer_bad_norm.config = _make_omni_nft_config(full_routing, routing_weight_norm="invalid")
+            full_batch = _make_omni_nft_batch(
+                scores=scores,
+                uid=uid,
+                reward_names=["rare", "dense"],
+                valid_mask=valid_mask,
+            )
+            with pytest.raises(ValueError, match="Invalid routing_weight_norm"):
+                trainer_bad_norm._prepare_actor_batch(full_batch, scores)
+            assert trainer_bad_norm._reward_std_ema == initial_ema
+
+    for bad_names in (["rare"], ["rare", "dense", "extra"]):
+        for initial_ema in ({}, {"rare": 2.5}):
+            ema_state = dict(initial_ema)
+            with pytest.raises(ValueError, match="reward_names count"):
+                diffusion_algos.OmniNFTLoss._compute_component_advantages(
+                    scores=scores,
+                    uid=uid,
+                    norm_by_std=True,
+                    global_std=True,
+                    valid_mask=valid_mask,
+                    reward_names=bad_names,
+                    std_ema_state=ema_state,
+                )
+            assert ema_state == initial_ema
