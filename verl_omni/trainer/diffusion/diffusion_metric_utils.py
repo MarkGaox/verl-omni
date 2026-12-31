@@ -230,6 +230,6 @@ def compute_reward_extra_metrics_diffusion(reward_extra_infos_dict: dict) -> dic
             continue
 
         if error_flag:
-            metrics[f"critic/{key}/count"] = int(np.sum(values))
+            metrics[f"critic/{key}/count"] = int(np.count_nonzero(np.asarray(values, dtype=np.float64) > 0))
         metrics[f"critic/{key}/mean"] = float(np.mean(values))
     return metrics

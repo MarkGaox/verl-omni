@@ -15,6 +15,7 @@
 
 import hashlib
 import logging
+import math
 import random
 import zlib
 from abc import ABC, abstractmethod
@@ -1323,6 +1324,35 @@ class OmniNFTLoss(DiffusionNFTLoss):
         return mask
 
     @staticmethod
+    def _resolve_component_std(
+        batch_std: torch.Tensor,
+        prev_ema: float | None,
+        *,
+        use_ema_for_batch: bool,
+        ema_decay: float,
+    ) -> tuple[torch.Tensor, float | None]:
+        batch_std_val = float(batch_std.item())
+        if prev_ema is None or not math.isfinite(prev_ema) or prev_ema <= 0.0:
+            seed = batch_std_val if math.isfinite(batch_std_val) and batch_std_val > 0.0 else None
+            return batch_std, seed
+        if not math.isfinite(batch_std_val):
+            resolved = (
+                torch.tensor(prev_ema, device=batch_std.device, dtype=batch_std.dtype)
+                if use_ema_for_batch
+                else batch_std
+            )
+            return resolved, None
+        updated_ema = ema_decay * prev_ema + (1.0 - ema_decay) * batch_std_val
+        if not math.isfinite(updated_ema):
+            return batch_std, None
+        resolved = (
+            torch.tensor(updated_ema, device=batch_std.device, dtype=batch_std.dtype)
+            if use_ema_for_batch
+            else batch_std
+        )
+        return resolved, updated_ema
+
+    @staticmethod
     def _compute_masked_global_stds(
         scores: torch.Tensor,
         valid_mask: torch.Tensor,
@@ -1351,19 +1381,18 @@ class OmniNFTLoss(DiffusionNFTLoss):
                 stds[col] = batch_std
                 continue
             key = reward_names[col] if reward_names is not None else str(col)
-            batch_std_val = float(batch_std.item())
             prev_ema = pending_ema_updates.get(key, std_ema_state.get(key))
-            if prev_ema is None or prev_ema <= 0.0:
-                if batch_std_val > 0.0:
-                    pending_ema_updates[key] = batch_std_val
-                stds[col] = batch_std
-            else:
-                updated_ema = ema_decay * prev_ema + (1.0 - ema_decay) * batch_std_val
-                pending_ema_updates[key] = updated_ema
-                if applicable_prompts < min_applicable_prompts_for_batch_std and applicable_prompts < len(groups):
-                    stds[col] = torch.tensor(updated_ema, device=scores.device, dtype=scores.dtype)
-                else:
-                    stds[col] = batch_std
+            use_ema_for_batch = applicable_prompts < min_applicable_prompts_for_batch_std and applicable_prompts < len(
+                groups
+            )
+            stds[col], next_ema = OmniNFTLoss._resolve_component_std(
+                batch_std,
+                prev_ema,
+                use_ema_for_batch=use_ema_for_batch,
+                ema_decay=ema_decay,
+            )
+            if next_ema is not None:
+                pending_ema_updates[key] = next_ema
         if std_ema_state is not None:
             std_ema_state.update(pending_ema_updates)
         return stds
@@ -1575,6 +1604,7 @@ class OmniNFTLoss(DiffusionNFTLoss):
         )
 
         valid_mask = batch.batch.get("reward_valid_mask")
+        staged_ema_state = dict(std_ema_state) if std_ema_state is not None else None
         reward_advantages = cls._compute_component_advantages(
             scores=scores,
             uid=batch.non_tensor_batch["uid"],
@@ -1582,7 +1612,7 @@ class OmniNFTLoss(DiffusionNFTLoss):
             global_std=algorithm_cfg.global_std,
             valid_mask=valid_mask,
             reward_names=reward_names,
-            std_ema_state=std_ema_state,
+            std_ema_state=staged_ema_state,
         )
         modality_advantages = cls._route_component_advantages(
             reward_advantages,
@@ -1604,6 +1634,8 @@ class OmniNFTLoss(DiffusionNFTLoss):
         batch.batch["advantages"] = summary_advantages
         batch.batch["returns"] = summary_advantages
         batch.batch["sample_level_rewards"] = scores
+        if std_ema_state is not None and staged_ema_state is not None:
+            std_ema_state.update(staged_ema_state)
         return batch
 
 

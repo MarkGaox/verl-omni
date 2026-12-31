@@ -24,6 +24,7 @@ from verl.trainer.distillation import is_distillation_enabled
 from verl_omni.trainer.config.algorithm import OLD_POLICY_DECAY_SCHEDULES
 from verl_omni.utils.reward_score.reward_utils import (
     is_reward_applicable_key,
+    is_reward_errors_key,
     is_scalar_reward_number,
     reduce_ar_trace_values,
     to_reward_extra_column,
@@ -145,6 +146,7 @@ def _reduce_ar_extra_column(
     num_traces: int,
     avg_size: int,
     applicable_key: bool,
+    errors_key: bool = False,
 ) -> np.ndarray:
     expected = num_traces * avg_size
     if values.ndim == 1 and values.shape[0] == expected:
@@ -157,6 +159,7 @@ def _reduce_ar_extra_column(
         reduce_ar_trace_values(
             flat_values[trace_idx * avg_size : (trace_idx + 1) * avg_size],
             applicable_key=applicable_key,
+            errors_key=errors_key,
         )
         for trace_idx in range(num_traces)
     ]
@@ -205,6 +208,7 @@ def extract_ar_reward_tensor(batch_reward: DataProto, ar_batch: DataProto, avg_s
             num_traces=num_rewards,
             avg_size=avg_size,
             applicable_key=is_reward_applicable_key(key),
+            errors_key=is_reward_errors_key(key),
         )
         ar_reward_extra_keys.append(key)
     ar_batch.meta_info["reward_extra_keys"] = ar_reward_extra_keys

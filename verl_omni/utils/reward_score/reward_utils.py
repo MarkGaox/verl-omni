@@ -248,9 +248,19 @@ def is_scalar_reward_number(value: Any) -> bool:
     return not isinstance(value, bool | np.bool_) and isinstance(value, int | float | np.number)
 
 
-def reduce_ar_trace_values(values: Sequence[Any], *, applicable_key: bool = False) -> Any:
+def reduce_ar_trace_values(
+    values: Sequence[Any],
+    *,
+    applicable_key: bool = False,
+    errors_key: bool = False,
+) -> Any:
     """Reduce one AR trace's diffusion rollout diagnostic values into a single trace summary."""
-    items = [True if (applicable_key and value is None) else value for value in values]
+    if applicable_key:
+        items = [True if value is None else value for value in values]
+    elif errors_key:
+        items = [0.0 if value is None else value for value in values]
+    else:
+        items = list(values)
     observed = [value for value in items if value is not None]
     if not observed:
         return None

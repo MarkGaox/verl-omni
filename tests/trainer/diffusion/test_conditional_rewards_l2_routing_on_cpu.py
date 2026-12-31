@@ -113,7 +113,7 @@ def _make_omni_nft_config(
     routing_by_name: dict[str, dict[str, float]],
     *,
     routing_weight_norm: str = "none",
-    adv_clip_max: float = 2.5,
+    adv_clip_max: float | None = 2.5,
     norm_adv_by_std: bool = True,
     global_std: bool = True,
 ) -> SimpleNamespace:
@@ -1498,3 +1498,262 @@ def test_omninft_validation_errors_do_not_mutate_std_ema() -> None:
                     std_ema_state=ema_state,
                 )
             assert ema_state == initial_ema
+
+
+def test_composite_ar_reward_errors_preserve_true_error_rate_and_nonzero_count() -> None:
+    from verl.trainer.ppo.metric_utils import process_validation_metrics
+
+    from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopWorker
+    from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
+        extend_aligned_reward_extra_infos,
+        extract_ar_reward_tensor,
+    )
+
+    batch_reward = DataProto.from_dict(
+        tensors={"rm_scores": torch.tensor([[0.0], [0.0], [1.0], [1.0], [1.0], [1.0], [1.0], [1.0]])},
+        non_tensors={
+            "reward/combined": np.array([0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32),
+            "reward/ar": np.array([0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32),
+            "reward/ar/errors": np.array([1, 1, None, None, None, None, None, None], dtype=object),
+        },
+        meta_info={"reward_extra_keys": ["reward/combined", "reward/ar", "reward/ar/errors"]},
+    )
+    pre_detach_metrics = compute_reward_extra_metrics_diffusion(
+        {"reward/ar/errors": batch_reward.non_tensor_batch["reward/ar/errors"]}
+    )
+    assert pre_detach_metrics == {
+        "critic/reward/ar/errors/count": 2,
+        "critic/reward/ar/errors/mean": pytest.approx(0.25),
+    }
+
+    ar_batch = DataProto.from_dict(tensors={"responses": torch.zeros(2, 4, dtype=torch.long)})
+    extract_ar_reward_tensor(batch_reward, ar_batch, avg_size=4)
+    ar_errors_col = ar_batch.non_tensor_batch["reward/ar/errors"]
+    assert ar_errors_col.tolist() == [pytest.approx(0.5), pytest.approx(0.0)]
+
+    ar_train_metrics = compute_reward_extra_metrics_diffusion({"reward/ar/errors": ar_errors_col})
+    assert ar_train_metrics == {
+        "critic/reward/ar/errors/count": 1,
+        "critic/reward/ar/errors/mean": pytest.approx(0.25),
+    }
+    assert compute_reward_extra_metrics_diffusion({"reward/ar/errors": np.array([0.0, 0.0])}) == {
+        "critic/reward/ar/errors/count": 0,
+        "critic/reward/ar/errors/mean": pytest.approx(0.0),
+    }
+
+    accum: dict[str, list] = {"reward": [0.5, 1.0]}
+    extend_aligned_reward_extra_infos(accum, {"reward/ar/errors": ar_errors_col}, num_rows=2)
+    ar_val_metrics = process_validation_metrics(["ds", "ds"], ["p0", "p1"], accum)
+    assert ar_val_metrics["ds"]["reward/ar/errors"]["mean@1"] == pytest.approx(0.25)
+
+    worker = object.__new__(CompositeAgentLoopWorker)
+    worker.reward_loop_worker_handles = [object()]
+    output_obj = SimpleNamespace(ar_reward_score=None)
+    ar_internal = SimpleNamespace(ar_reward_score=None, extra_fields={})
+    worker._apply_ar_reward_from_diffusion_internals(
+        output_obj,
+        ar_internal,
+        [
+            SimpleNamespace(
+                extra_fields={
+                    "reward_extra_info": {
+                        "reward/combined": 0.0,
+                        "reward/opt": 0.0,
+                        "reward/opt/errors": 1,
+                        "reward/errors": 0.8,
+                    }
+                }
+            ),
+            SimpleNamespace(extra_fields={"reward_extra_info": {"reward/combined": 1.0, "reward/opt": 1.0}}),
+            SimpleNamespace(extra_fields={"reward_extra_info": {"reward/combined": 1.0, "reward/opt": 1.0}}),
+            SimpleNamespace(extra_fields={"reward_extra_info": {"reward/combined": 1.0, "reward/opt": 1.0}}),
+        ],
+    )
+    assert ar_internal.extra_fields["reward_extra_info"]["reward/opt/errors"] == pytest.approx(0.25)
+    assert ar_internal.extra_fields["reward_extra_info"]["reward/errors"] == pytest.approx(0.8)
+
+
+def test_omni_trainers_and_launchers_reject_routing_weight_norm(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ray
+    import verl.trainer.config
+    from omegaconf import open_dict
+
+    from verl_omni.trainer import main_diffusion_v1, main_omni
+    from verl_omni.trainer.omni.ray_omni_trainer import OmniDirectPreferenceRayTrainer, OmniPPOTrainerSync
+    from verl_omni.trainer.omni.ray_omni_trainer_colocate_async import OmniPPOTrainerColocateAsync
+    from verl_omni.trainer.omni.ray_omni_trainer_separate_async import OmniPPOTrainerSeparateAsync
+
+    cfg_dir = os.path.abspath("verl_omni/trainer/config")
+    verl_cfg_dir = verl.trainer.config.__path__[0]
+
+    for norm in ("l2", "l1", "invalid", None):
+        dp_cfg = OmegaConf.create(
+            {
+                "algorithm": {
+                    "trainer_type": "direct_preference",
+                    "sample_source": "offline",
+                    "routing_weight_norm": norm,
+                },
+                "actor_rollout_ref": {
+                    "hybrid_engine": True,
+                    "model": {"model_type": "omni_model", "lora_rank": 0},
+                    "actor": {
+                        "omni_loss": {"loss_mode": "dpo"},
+                        "diffusion_loss": {"loss_mode": "omni_nft"},
+                    },
+                },
+                "data": {"train_batch_size": 4},
+                "trainer": {"device": "cpu"},
+            }
+        )
+        with pytest.raises(ValueError, match="routing_weight_norm"):
+            OmniDirectPreferenceRayTrainer(dp_cfg)
+
+    with initialize_config_dir(config_dir=cfg_dir, version_base=None):
+        sync_cfg = compose(
+            config_name="omni_trainer",
+            overrides=[
+                f"++hydra.searchpath=[file://{verl_cfg_dir}]",
+                "actor_rollout_ref.model.path=/tmp/dummy",
+            ],
+        )
+        coloc_cfg = compose(
+            config_name="omni_trainer",
+            overrides=[
+                f"++hydra.searchpath=[file://{verl_cfg_dir}]",
+                "trainer.v1.trainer_mode=omni_colocate_async",
+                "actor_rollout_ref.model.path=/tmp/dummy",
+            ],
+        )
+        sep_cfg = compose(
+            config_name="omni_trainer",
+            overrides=[
+                f"++hydra.searchpath=[file://{verl_cfg_dir}]",
+                "trainer.v1.trainer_mode=omni_separate_async",
+                "actor_rollout_ref.model.path=/tmp/dummy",
+                "actor_rollout_ref.rollout.nnodes=1",
+                "actor_rollout_ref.rollout.n_gpus_per_node=1",
+                "actor_rollout_ref.rollout.checkpoint_engine.backend=nccl",
+                "data.train_batch_size=32",
+                "actor_rollout_ref.actor.ppo_mini_batch_size=8",
+            ],
+        )
+        diff_v1_cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=[
+                "algorithm.trainer_type=policy_gradient",
+                "actor_rollout_ref.actor.diffusion_loss.loss_mode=flow_grpo",
+                "algorithm.routing_weight_norm=l2",
+            ],
+        )
+
+    launch_calls: list[object] = []
+    monkeypatch.setattr(main_omni, "launch_ray_task_runner", lambda *args, **kwargs: launch_calls.append(args))
+
+    for norm in ("l2", "l1", "invalid", None):
+        for trainer_cls, base_cfg in (
+            (OmniPPOTrainerSync, sync_cfg),
+            (OmniPPOTrainerColocateAsync, coloc_cfg),
+            (OmniPPOTrainerSeparateAsync, sep_cfg),
+        ):
+            cfg_copy = OmegaConf.create(OmegaConf.to_container(base_cfg, resolve=False))
+            with open_dict(cfg_copy):
+                cfg_copy.algorithm.routing_weight_norm = norm
+            with pytest.raises(ValueError, match="routing_weight_norm"):
+                trainer_cls(cfg_copy)
+        cfg_omni_launch = OmegaConf.create(OmegaConf.to_container(sync_cfg, resolve=False))
+        with open_dict(cfg_omni_launch):
+            cfg_omni_launch.algorithm.routing_weight_norm = norm
+        with pytest.raises(ValueError, match="routing_weight_norm"):
+            main_omni.run_omni(cfg_omni_launch)
+    assert launch_calls == []
+
+    ray_init_calls: list[object] = []
+    monkeypatch.setattr(ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(ray, "init", lambda *args, **kwargs: ray_init_calls.append(kwargs))
+    with pytest.raises(ValueError, match="routing_weight_norm"):
+        main_diffusion_v1.run_diffusion_v1(diff_v1_cfg)
+    assert ray_init_calls == []
+
+
+def test_omninft_ema_transactional_on_error_and_immune_to_nonfinite_scores() -> None:
+    scores_ok = torch.tensor([[1.0, 0.2], [3.0, 0.8], [0.0, 0.1], [0.0, 0.9]])
+    mask = torch.tensor([[True, True], [True, True], [False, True], [False, True]], dtype=torch.bool)
+    uid = ["p0", "p0", "p1", "p1"]
+    routing = {"rare": {"video": 1.0, "audio": 0.0}, "dense": {"video": 1.0, "audio": 1.0}}
+
+    ema_before = {"rare": 2.0}
+    ema_state = dict(ema_before)
+    bad_cfg = _make_omni_nft_config(routing, routing_weight_norm="l2", adv_clip_max=None)
+    batch = _make_omni_nft_batch(scores=scores_ok, uid=uid, reward_names=["rare", "dense"], valid_mask=mask)
+    with pytest.raises(TypeError):
+        diffusion_algos.OmniNFTLoss.prepare_actor_batch(batch, scores_ok, bad_cfg, std_ema_state=ema_state)
+    assert ema_state == ema_before
+
+    good_cfg = _make_omni_nft_config(routing, routing_weight_norm="l2", adv_clip_max=2.5)
+    diffusion_algos.OmniNFTLoss.prepare_actor_batch(batch, scores_ok, good_cfg, std_ema_state=ema_state)
+    assert ema_state["rare"] == pytest.approx(0.9 * 2.0 + 0.1 * 1.0)
+    assert "dense" in ema_state
+
+    for bad_value in (float("nan"), float("inf")):
+        scores_bad = torch.tensor([[bad_value, 0.2], [0.5, 0.8], [0.0, 0.1], [0.0, 0.9]])
+
+        seeded_ema = {"rare": 2.0}
+        diffusion_algos.OmniNFTLoss._compute_component_advantages(
+            scores=scores_bad,
+            uid=uid,
+            norm_by_std=True,
+            global_std=True,
+            valid_mask=mask,
+            reward_names=["rare", "dense"],
+            std_ema_state=seeded_ema,
+        )
+        assert seeded_ema["rare"] == pytest.approx(2.0)
+        adv_next = diffusion_algos.OmniNFTLoss._compute_component_advantages(
+            scores=scores_ok,
+            uid=uid,
+            norm_by_std=True,
+            global_std=True,
+            valid_mask=mask,
+            reward_names=["rare", "dense"],
+            std_ema_state=seeded_ema,
+        )
+        assert torch.isfinite(adv_next).all()
+        assert seeded_ema["rare"] == pytest.approx(1.9)
+        torch.testing.assert_close(adv_next[:2, 0], torch.tensor([-1.0, 1.0]) / (1.9 + 1e-4))
+
+        unseeded_ema: dict[str, float] = {}
+        diffusion_algos.OmniNFTLoss._compute_component_advantages(
+            scores=scores_bad,
+            uid=uid,
+            norm_by_std=True,
+            global_std=True,
+            valid_mask=mask,
+            reward_names=["rare", "dense"],
+            std_ema_state=unseeded_ema,
+        )
+        assert "rare" not in unseeded_ema
+        adv_after_unseeded = diffusion_algos.OmniNFTLoss._compute_component_advantages(
+            scores=scores_ok,
+            uid=uid,
+            norm_by_std=True,
+            global_std=True,
+            valid_mask=mask,
+            reward_names=["rare", "dense"],
+            std_ema_state=unseeded_ema,
+        )
+        assert torch.isfinite(adv_after_unseeded).all()
+        assert unseeded_ema["rare"] == pytest.approx(1.0)
+
+    corrupted_ema = {"rare": float("nan")}
+    adv_healed = diffusion_algos.OmniNFTLoss._compute_component_advantages(
+        scores=scores_ok,
+        uid=uid,
+        norm_by_std=True,
+        global_std=True,
+        valid_mask=mask,
+        reward_names=["rare", "dense"],
+        std_ema_state=corrupted_ema,
+    )
+    assert torch.isfinite(adv_healed).all()
+    assert corrupted_ema["rare"] == pytest.approx(1.0)

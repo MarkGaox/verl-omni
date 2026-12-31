@@ -57,6 +57,7 @@ from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.utils.reward_score.reward_utils import (
     build_reward_extra_batch,
     is_reward_applicable_key,
+    is_reward_errors_key,
     reduce_ar_trace_values,
 )
 
@@ -442,11 +443,10 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
         for key in all_keys:
             if key == reward_key or not key.startswith(sub_prefix):
                 continue
-            applicable_key = is_reward_applicable_key(key)
-            default_val = True if applicable_key else None
             reduced = reduce_ar_trace_values(
-                [info.get(key, default_val) for info in reward_extra_infos],
-                applicable_key=applicable_key,
+                [info.get(key) for info in reward_extra_infos],
+                applicable_key=is_reward_applicable_key(key),
+                errors_key=is_reward_errors_key(key),
             )
             if reduced is not None:
                 ar_reward_extra_info[key] = reduced
