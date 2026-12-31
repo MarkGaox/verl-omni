@@ -20,14 +20,16 @@ from typing import Optional
 from verl.base_config import BaseConfig
 from verl.trainer.config.algorithm import AlgoConfig, RolloutCorrectionConfig
 
+from verl_omni.utils.misc.config import VALID_ROUTING_WEIGHT_NORMS
+
 __all__ = [
     "OLD_POLICY_DECAY_SCHEDULES",
+    "VALID_ROUTING_WEIGHT_NORMS",
     "DeterminismConfig",
     "DiffusionAlgoConfig",
     "OmniAlgoConfig",
     "RolloutCorrectionConfig",
 ]
-
 
 OLD_POLICY_DECAY_SCHEDULES = {
     "copy": (0, 0.0, 0.0, 0.0),
@@ -38,7 +40,7 @@ OLD_POLICY_DECAY_SCHEDULES = {
 }
 
 
-def _validate_choice(name: str, value: str, valid: set[str]) -> None:
+def _validate_choice(name: str, value: str, valid: set[str] | frozenset[str]) -> None:
     if value not in valid:
         raise ValueError(f"Invalid {name}: {value}. Must be one of {sorted(valid)}")
 
@@ -83,7 +85,7 @@ class DiffusionAlgoConfig(BaseConfig):
         _validate_choice(
             "adv_mode", self.adv_mode, {"continuous", "positive_only", "negative_only", "one_only", "binary"}
         )
-        _validate_choice("routing_weight_norm", self.routing_weight_norm, {"none", "l1", "l2"})
+        _validate_choice("routing_weight_norm", self.routing_weight_norm, VALID_ROUTING_WEIGHT_NORMS)
         _validate_choice("old_policy_decay_schedule", self.old_policy_decay_schedule, set(OLD_POLICY_DECAY_SCHEDULES))
         if self.old_policy_decay is not None and not 0 <= self.old_policy_decay <= 1:
             raise ValueError(f"old_policy_decay must be in [0, 1], got {self.old_policy_decay}.")

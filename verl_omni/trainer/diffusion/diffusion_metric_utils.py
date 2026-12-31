@@ -21,6 +21,8 @@ import numpy as np
 import torch
 from verl import DataProto
 
+from verl_omni.utils.reward_score.reward_utils import is_reward_applicable_key, is_reward_errors_key
+
 
 def compute_data_metrics_diffusion(batch: DataProto) -> dict[str, Any]:
     """
@@ -204,8 +206,8 @@ def compute_reward_extra_metrics_diffusion(reward_extra_infos_dict: dict) -> dic
     """Average observed diagnostics and report optional-term failure counts and rates over the whole batch."""
     metrics = {}
     for key, values in reward_extra_infos_dict.items():
-        error_flag = key.startswith("reward/") and key.endswith("/errors")
-        applicable_flag = key.startswith("reward/") and key.endswith("/applicable")
+        error_flag = is_reward_errors_key(key)
+        applicable_flag = is_reward_applicable_key(key)
         if isinstance(values, np.ndarray) and values.dtype == object:
             values = values.tolist()
         if isinstance(values, list):

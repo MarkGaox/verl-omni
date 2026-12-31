@@ -27,7 +27,7 @@ from verl import DataProto
 from verl.experimental.reward_loop.reward_manager.base import RewardManagerBase
 
 from verl_omni.protocol.rollout_media import PRIMARY_ARTIFACT, ArtifactContractError
-from verl_omni.utils.reward_score.reward_utils import get_audio
+from verl_omni.utils.reward_score.reward_utils import get_audio, validate_positive_fps
 from verl_omni.utils.reward_score.scorers.registry import load_reward_object as load_extern_object
 from verl_omni.workers.config.reward import (
     REWARD_TERM_METADATA_KEYS,
@@ -52,27 +52,17 @@ def _multi_reward_placeholder(**kwargs):
 
 
 def _validate_required_fps(key: str, fps: Any) -> None:
-    """Validate an explicit ``fps`` argument on native AV reward functions."""
-    if fps == "auto":
+    if isinstance(fps, str) and fps == "auto":
         return
-    message = f"Invalid arguments for sub-reward {key!r}: fps must be finite and positive (or 'auto'), got {fps!r}"
-    is_bool = (
-        isinstance(fps, bool | np.bool_)
-        or (isinstance(fps, np.ndarray) and fps.dtype == np.bool_)
-        or (isinstance(fps, torch.Tensor) and fps.dtype == torch.bool)
-    )
-    if is_bool:
-        raise ValueError(message)
     try:
-        numeric_fps = float(fps)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(message) from exc
-    if not math.isfinite(numeric_fps) or numeric_fps <= 0:
-        raise ValueError(message)
+        validate_positive_fps(fps)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid arguments for sub-reward {key!r}: fps must be finite and positive (or 'auto'), got {fps!r}"
+        ) from exc
 
 
 def _apply_sub_reward_result(term: dict[str, Any], result: Any, reward_extra_info: dict[str, Any]) -> float:
-    """Record one sub-reward outcome into ``reward_extra_info`` and return its weighted score contribution."""
     key = term["key"]
     if isinstance(result, BaseException):
         if not isinstance(result, Exception):
@@ -114,7 +104,6 @@ def _apply_sub_reward_result(term: dict[str, Any], result: Any, reward_extra_inf
 
 
 def _parse_sub_reward_result(result: Any) -> tuple[bool, float, dict[str, Any]]:
-    """Extract applicability, finite scalar score, and extra diagnostics from one scorer return."""
     if isinstance(result, dict):
         if "applicable" in result:
             applicable = result["applicable"]
@@ -324,7 +313,6 @@ class MultiRewardManager(RewardManagerBase, ABC):
         data: DataProto,
         solution_audio: tuple[np.ndarray, int] | None,
     ) -> dict[str, Any]:
-        """Resolve and validate filtered kwargs for a single sub-reward term."""
         key = sub["key"]
         sig = sub["sig"]
         extra_args = sub["extra_args"]
@@ -367,7 +355,6 @@ class MultiRewardManager(RewardManagerBase, ABC):
         return filtered_kwargs
 
     async def _run_sub_reward_term(self, sub: dict[str, Any], filtered_kwargs: dict[str, Any]) -> Any:
-        """Execute one sub-reward term respecting async/sync and concurrency settings."""
         fn = sub["fn"]
         executor = self._engine_reward_executors.get(sub["model"])
         if executor is not None and "reward_model_tokenizer" in sub["sig"].parameters:
@@ -387,7 +374,6 @@ class MultiRewardManager(RewardManagerBase, ABC):
 
     @staticmethod
     async def _drain_sub_reward_tasks(admitted_tasks: list[asyncio.Task[Any]]) -> None:
-        """Cancel and await any in-flight sub-reward tasks despite repeated cancellation."""
         for task in admitted_tasks:
             task.cancel()
         if admitted_tasks:

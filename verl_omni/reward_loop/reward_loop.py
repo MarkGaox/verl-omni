@@ -17,18 +17,18 @@ import logging
 import math
 from collections.abc import Callable
 
-import numpy as np
 import ray
 import torch
 from omegaconf import open_dict
 from tensordict import TensorDict
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.reward_loop.reward_loop import RewardLoopWorker
-from verl.protocol import DataProto
+from verl.protocol import DataProto, pad_dataproto_to_divisor
 from verl.trainer.ppo.reward import resolve_reward_manager_cls
 
 from verl_omni.protocol.rollout_media import ArtifactContractError
 from verl_omni.utils.misc.asyncio_utils import await_owned, settle_owned
+from verl_omni.utils.reward_score.reward_utils import build_reward_extra_batch
 from verl_omni.workers.config.reward import (
     accelerator_workers_enabled,
     get_reward_model_entries,
@@ -449,12 +449,44 @@ class OmniRewardLoopManager(RewardLoopManager):
             raise BaseExceptionGroup("FSDP scoring worker construction failed", errors) from None
         return workers
 
-    def compute_rm_score(self, data, *, on_release: Callable[[], None] | None = None):
+    def _compute_legacy_rm_score(self, data: DataProto) -> DataProto:
+        if self.reward_model_manager is not None:
+            self.reward_model_manager.wake_up()
+        try:
+            num_workers = len(self.reward_loop_workers)
+            padded_data, pad_size = pad_dataproto_to_divisor(data, num_workers)
+            chunks = padded_data.chunk(num_workers)
+            outputs = ray.get(
+                [
+                    worker.compute_score_batch.remote(chunk)
+                    for worker, chunk in zip(self.reward_loop_workers, chunks, strict=True)
+                ]
+            )
+            outputs_flat = [item for sublist in outputs for item in sublist]
+            if pad_size > 0:
+                outputs_flat = outputs_flat[: len(data)]
+
+            scores = [item["reward_score"] for item in outputs_flat]
+            rm_scores = self.reward_manager_cls.assemble_rm_scores(data, scores)
+            batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
+
+            reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]
+            reward_extra_keys, non_tensor_batch = build_reward_extra_batch(reward_extra_infos)
+        finally:
+            if self.reward_model_manager is not None:
+                self.reward_model_manager.sleep()
+        return DataProto(
+            batch=batch,
+            non_tensor_batch=non_tensor_batch,
+            meta_info={"reward_extra_keys": reward_extra_keys},
+        )
+
+    def compute_rm_score(self, data: DataProto, *, on_release: Callable[[], None] | None = None) -> DataProto:
         """Score a batch synchronously. See `async_compute_rm_score` for release confirmation."""
         if not self.multi_reward_model_manager.models:
             if on_release is not None:
                 raise ValueError("Release confirmation requires named reward models")
-            return super().compute_rm_score(data)
+            return self._compute_legacy_rm_score(data)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -472,7 +504,9 @@ class OmniRewardLoopManager(RewardLoopManager):
             raise error
         return result
 
-    async def async_compute_rm_score(self, data, *, on_release: Callable[[], None] | None = None):
+    async def async_compute_rm_score(
+        self, data: DataProto, *, on_release: Callable[[], None] | None = None
+    ) -> DataProto:
         """Score a batch and optionally acknowledge release before returning or raising.
 
         The callback runs at most once under the score lock after accepted scoring
@@ -485,7 +519,7 @@ class OmniRewardLoopManager(RewardLoopManager):
         if not self.multi_reward_model_manager.models:
             if on_release is not None:
                 raise ValueError("Release confirmation requires named reward models")
-            return await asyncio.to_thread(super().compute_rm_score, data)
+            return await asyncio.to_thread(self._compute_legacy_rm_score, data)
         async with self._score_lock:
             if on_release is not None:
                 return await self._score_with_release_confirmation(data, on_release)
@@ -600,16 +634,7 @@ class OmniRewardLoopManager(RewardLoopManager):
             rm_scores = self.reward_manager_cls.assemble_rm_scores(data, merged_scores)
         batch_tensors["rm_scores"] = rm_scores
         batch = TensorDict(batch_tensors, batch_size=len(data))
-        reward_extra_keys = list(dict.fromkeys(key for info in merged_infos for key in info))
-        non_tensor_batch = {
-            key: np.array(
-                [
-                    info.get(key, True) if key.startswith("reward/") and key.endswith("/applicable") else info.get(key)
-                    for info in merged_infos
-                ]
-            )
-            for key in reward_extra_keys
-        }
+        reward_extra_keys, non_tensor_batch = build_reward_extra_batch(merged_infos)
         return DataProto(
             batch=batch,
             non_tensor_batch=non_tensor_batch,

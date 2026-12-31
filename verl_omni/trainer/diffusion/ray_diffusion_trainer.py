@@ -75,6 +75,8 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
 )
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     _to_diffusion_worker_tensordict,
+    extend_aligned_reward_extra_infos,
+    extract_ar_reward_tensor,
     extract_reward,
     old_policy_decay,
     skip_old_log_prob,
@@ -98,7 +100,7 @@ from verl_omni.utils.logger.tracking import (
     log_val_samples,
     validate_audio_batch,
 )
-from verl_omni.utils.misc.config import resolve_lora_config, validate_seed_groups
+from verl_omni.utils.misc.config import resolve_lora_config, validate_routing_weight_norm, validate_seed_groups
 from verl_omni.workers.config.reward import reward_is_enabled, reward_role_required, streaming_reward_enabled
 from verl_omni.workers.rollout.replica import DiffusionLLMServerManager as LLMServerManager
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
@@ -398,6 +400,7 @@ class BaseRayDiffusionTrainer(ABC):
         """
 
         validate_seed_groups(config, supported=False)
+        validate_routing_weight_norm(config)
 
         # Store the tokenizer for text processing
         self.tokenizer = tokenizer
@@ -839,28 +842,7 @@ class BaseRayDiffusionTrainer(ABC):
         *,
         num_rows: int,
     ) -> None:
-        """Append one validation batch of reward diagnostics, padding absent keys safely.
-
-        Absent ``reward/*/applicable`` columns default to ``True`` so early-return
-        conditional scorers do not skew applicability means toward ``0.0``; all other
-        absent keys default to ``None``.
-        """
-        prior_rows = max(0, len(reward_extra_infos_dict.get("reward", [])) - num_rows)
-        present: set[str] = set()
-        for key, values in reward_extra_info.items():
-            column = values.tolist() if isinstance(values, np.ndarray) else values
-            if not isinstance(column, list):
-                column = [column]
-            if key not in reward_extra_infos_dict:
-                default_val = True if key.startswith("reward/") and key.endswith("/applicable") else None
-                reward_extra_infos_dict[key] = [default_val] * prior_rows
-            reward_extra_infos_dict[key].extend(column)
-            present.add(key)
-        for key in reward_extra_infos_dict:
-            if key == "reward" or key in present:
-                continue
-            default_val = True if key.startswith("reward/") and key.endswith("/applicable") else None
-            reward_extra_infos_dict[key].extend([default_val] * num_rows)
+        extend_aligned_reward_extra_infos(reward_extra_infos_dict, reward_extra_info, num_rows=num_rows)
 
     def _val_metrics_update(
         self,
@@ -1034,6 +1016,11 @@ class BaseRayDiffusionTrainer(ABC):
 
         return actor_rollout_resource_pool
 
+    def _builtin_agent_loop_manager(self) -> type[Any]:
+        from verl_omni.agent_loop import DiffusionAgentLoopManager
+
+        return DiffusionAgentLoopManager
+
     def _init_online_rollout_stack(self, actor_rollout_resource_pool):
         """Initialize rollout, reward, and checkpoint engines (online sampling only)."""
         # create reward loop manager
@@ -1059,11 +1046,7 @@ class BaseRayDiffusionTrainer(ABC):
         if manager_class_fqn:
             AgentLoopManager = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
         else:
-            from verl.experimental.agent_loop import AgentLoopManager
-
-            from verl_omni.agent_loop import DiffusionAgentLoopWorker
-
-            AgentLoopManager.agent_loop_workers_class = ray.remote(DiffusionAgentLoopWorker)
+            AgentLoopManager = self._builtin_agent_loop_manager()
 
         # infrastructure overview: https://verl.readthedocs.io/en/latest/advance/reward_loop.html#architecture-design
         # agent_reward_loop: streaming reward computation with actor rollout
@@ -1647,6 +1630,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
             self._validate_old_adapter_config()
         self._loss_fn = get_diffusion_loss_fn(loss_mode)
         self._loss_fn.validate_trainer_config(config)
+        self._reward_std_ema: dict[str, float] = {}
 
     def _validate_old_adapter_config(self):
         rollout_cfg = self.config.actor_rollout_ref.rollout
@@ -1760,19 +1744,10 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
     def _prepare_actor_batch(self, batch: DataProto, reward_tensor: torch.Tensor) -> DataProto:
         """Delegate algorithm-specific rollout-to-actor batch preparation."""
         reward_tensor = reward_tensor.squeeze(-1).float() if reward_tensor.ndim > 1 else reward_tensor.float()
-        injected_ema = "reward_valid_mask" in batch.batch and "reward_std_ema" not in batch.meta_info
-        if injected_ema:
-            if not hasattr(self, "_reward_std_ema"):
-                self._reward_std_ema: dict[str, float] = {}
-            batch.meta_info["reward_std_ema"] = self._reward_std_ema
-        try:
-            prepared = self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
-        finally:
-            if injected_ema:
-                batch.meta_info.pop("reward_std_ema", None)
-        if injected_ema and prepared is not None:
-            prepared.meta_info.pop("reward_std_ema", None)
-        return prepared
+        if self._loss_fn.supports_routing_weight_norm:
+            ema_state = self.__dict__.setdefault("_reward_std_ema", {})
+            return self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config, std_ema_state=ema_state)
+        return self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
 
     def _update_old_policy(self) -> tuple[bool, float, Literal["none", "copy", "ema"]]:
         algo_cfg = self.config.algorithm
@@ -2116,53 +2091,8 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         old_log_prob = DataProto.from_tensordict(old_log_prob)
         return old_log_prob, old_log_prob_mfu
 
-    def _extract_ar_reward_tensor(self, batch_reward: Any, ar_batch: DataProto, avg_size: int) -> Any:
-        if "rm_scores" not in ar_batch.batch.keys():
-            # A dedicated ``ar`` term (weight 0) is averaged and removed from the diffusion
-            # metrics. Without it, the AR advantage is the mean of the combined reward and
-            # the per-sample diffusion metrics stay in place.
-            detach_from_diffusion = "reward/ar" in batch_reward.non_tensor_batch
-            reward_key = "reward/ar" if detach_from_diffusion else "reward/combined"
-            assert reward_key in batch_reward.non_tensor_batch.keys(), (
-                "AR reward needs reward/ar, or reward/combined when no separate AR term is configured"
-            )
-
-            reward_scores = batch_reward.non_tensor_batch[reward_key]
-            if detach_from_diffusion:
-                batch_reward.non_tensor_batch.pop(reward_key)
-
-            # compute average score for each raw-refined prompt pairs
-            num_rewards = ar_batch.batch["responses"].shape[0]
-            assert (reward_scores.ndim == 1) and (num_rewards * avg_size == reward_scores.shape[0]), (
-                f"reward_scores shape: {reward_scores.shape}, num_rewards: {num_rewards}, avg_size: {avg_size}"
-            )
-            reward_mean = reward_scores.reshape(num_rewards, avg_size, 1).mean(axis=1)
-            ar_batch.batch["rm_scores"] = torch.from_numpy(reward_mean).float()
-            ar_batch.non_tensor_batch[reward_key] = reward_mean
-
-            if detach_from_diffusion:
-                batch_reward.meta_info["reward_extra_keys"].remove(reward_key)
-            all_reward_keys = list(batch_reward.meta_info["reward_extra_keys"])
-            reward_extra_keys = [reward_key]
-            sub_prefix = f"{reward_key}/" if detach_from_diffusion else "reward/"
-            for key in all_reward_keys:
-                if key == reward_key:
-                    continue
-                if key.startswith(sub_prefix):
-                    sub_scores = batch_reward.non_tensor_batch[key]
-                    if detach_from_diffusion:
-                        batch_reward.non_tensor_batch.pop(key)
-                        batch_reward.meta_info["reward_extra_keys"].remove(key)
-                    is_number = sub_scores.size > 0 and isinstance(sub_scores.flat[0], np.number)
-                    if is_number:
-                        if sub_scores.ndim == 1:
-                            sub_scores = sub_scores.reshape(-1, 1)
-                        sub_reward = sub_scores.reshape(num_rewards, avg_size, sub_scores.shape[1]).mean(axis=1)
-                    else:
-                        sub_reward = sub_scores[::avg_size]
-                    ar_batch.non_tensor_batch[key] = sub_reward
-                    reward_extra_keys.append(key)
-            ar_batch.meta_info["reward_extra_keys"] = reward_extra_keys
+    def _extract_ar_reward_tensor(self, batch_reward: DataProto, ar_batch: DataProto, avg_size: int) -> None:
+        extract_ar_reward_tensor(batch_reward, ar_batch, avg_size)
 
     @annotate_stage("actor_update")
     def _update_ar_actor(self, batch: DataProto) -> DataProto:

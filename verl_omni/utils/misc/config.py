@@ -15,6 +15,46 @@ from typing import Any
 
 from omegaconf import OmegaConf
 
+VALID_ROUTING_WEIGHT_NORMS = frozenset({"none", "l1", "l2"})
+
+
+def _read_config_attr(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj[key] if key in obj else default
+    return getattr(obj, key, default)
+
+
+def validate_routing_weight_norm(config: Any, *, loss_supports_norm: bool | None = None) -> str:
+    """Validate ``algorithm.routing_weight_norm`` and reject non-default values outside OmniNFT."""
+    algorithm_cfg = _read_config_attr(config, "algorithm")
+    norm = _read_config_attr(algorithm_cfg, "routing_weight_norm", "none")
+    if not isinstance(norm, str) or norm not in VALID_ROUTING_WEIGHT_NORMS:
+        raise ValueError(f"Invalid routing_weight_norm: {norm!r}. Must be one of {sorted(VALID_ROUTING_WEIGHT_NORMS)}.")
+    if norm == "none":
+        return norm
+
+    trainer_type = _read_config_attr(algorithm_cfg, "trainer_type", None)
+    if loss_supports_norm is not None:
+        if not loss_supports_norm or (trainer_type is not None and trainer_type != "direct_preference"):
+            raise ValueError(
+                f"algorithm.routing_weight_norm={norm!r} is only supported by the omni_nft loss "
+                "with algorithm.trainer_type='direct_preference'."
+            )
+        return norm
+
+    actor_ref = _read_config_attr(config, "actor_rollout_ref")
+    actor = _read_config_attr(actor_ref, "actor")
+    diffusion_loss = _read_config_attr(actor, "diffusion_loss")
+    loss_mode = _read_config_attr(diffusion_loss, "loss_mode", None)
+    if trainer_type != "direct_preference" or loss_mode != "omni_nft":
+        raise ValueError(
+            f"algorithm.routing_weight_norm={norm!r} is only supported by the omni_nft loss "
+            "with algorithm.trainer_type='direct_preference'."
+        )
+    return norm
+
 
 def _select(config: Any, path: str, default: Any = None) -> Any:
     """Read a dotted path from an OmegaConf node or a plain config object.
@@ -736,6 +776,7 @@ def validate_config(config: Any) -> None:
 
     _apply_deprecated_trainer_train_ar(config)
     _instantiate_algorithm_config(config)
+    validate_routing_weight_norm(config)
     _validate_composite_policy_gradient_config(config)
     _validate_separate_config(config)
     # Omni actors have no ``diffusion_loss``; these gates are diffusion-only.

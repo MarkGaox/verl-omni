@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for prompt-level conditional rewards, fps='auto', and L2 routing normalization."""
 
 import math
 import os
@@ -323,7 +322,6 @@ def test_sidecar_and_metrics_persist_reward_valid_mask_and_boolean_applicable():
     assert "reward_valid_mask" in tq_utils.diffusion_metric_tq_fields("direct_preference")
 
     metrics = compute_data_metrics_diffusion(data)
-    # Row means over ONLY valid components: [0.4, 0.8, 0.6, 0.6] -> mean 0.6, min 0.4, max 0.8.
     assert metrics["critic/rewards/mean"] == pytest.approx(0.6)
     assert metrics["critic/rewards/min"] == pytest.approx(0.4)
     assert metrics["critic/rewards/max"] == pytest.approx(0.8)
@@ -331,7 +329,6 @@ def test_sidecar_and_metrics_persist_reward_valid_mask_and_boolean_applicable():
     assert metrics["critic/reward/anchor/applicable/mean"] == pytest.approx(0.5)
     assert metrics["critic/reward/quality/mean"] == pytest.approx(0.5)
 
-    # Direct numpy bool array and object bool list must both log cleanly.
     extra = compute_reward_extra_metrics_diffusion(
         {
             "reward/a/applicable": np.array([True, False, True, False], dtype=bool),
@@ -339,7 +336,6 @@ def test_sidecar_and_metrics_persist_reward_valid_mask_and_boolean_applicable():
         }
     )
     assert extra["critic/reward/a/applicable/mean"] == pytest.approx(0.5)
-    # Omitted applicable (None) defaults to True, so [True, None, False] -> 2/3.
     assert extra["critic/reward/b/applicable/mean"] == pytest.approx(2.0 / 3.0)
 
 
@@ -357,7 +353,6 @@ def test_omni_nft_rejects_per_uid_valid_mask_mismatch():
 
 
 def test_omni_nft_masked_global_std_and_ema_guard_with_step0_fallback():
-    """Masked global_std excludes N/A zeros, falls back safely on step 0, and smooths sparse batches."""
     ema_state: dict[str, float] = {}
     uid = ["p0", "p0", "p1", "p1"]
     scores_step0 = torch.tensor(
@@ -378,7 +373,6 @@ def test_omni_nft_masked_global_std_and_ema_guard_with_step0_fallback():
         dtype=torch.bool,
     )
 
-    # Step 0 has only 1 applicable prompt (< 4) for component 0 and empty EMA -> safe batch_std fallback.
     adv0 = diffusion_algos.OmniNFTLoss._compute_component_advantages(
         scores=scores_step0,
         uid=uid,
@@ -393,7 +387,6 @@ def test_omni_nft_masked_global_std_and_ema_guard_with_step0_fallback():
     assert ema_state["rare"] == pytest.approx(expected_std0.item())
     torch.testing.assert_close(adv0[2:, 0], torch.tensor([-1.0, 1.0]) / (expected_std0 + 1e-4))
 
-    # Step 1 also has 1 applicable prompt (< 4) with a noisy 10x larger std -> EMA 0.9 damps spike.
     scores_step1 = torch.tensor(
         [
             [0.0, 0.2],
@@ -416,7 +409,6 @@ def test_omni_nft_masked_global_std_and_ema_guard_with_step0_fallback():
     assert ema_state["rare"] == pytest.approx(expected_ema1)
     torch.testing.assert_close(adv1[2:, 0], torch.tensor([-10.0, 10.0]) / (expected_ema1 + 1e-4))
 
-    # All-inapplicable column produces finite exact zeros without mutating EMA.
     prev_rare_ema = ema_state["rare"]
     all_false = torch.tensor([[False, True]] * 4, dtype=torch.bool)
     adv_none = diffusion_algos.OmniNFTLoss._compute_component_advantages(
@@ -468,8 +460,6 @@ def test_routing_weight_norm_config_and_math(norm: str):
     config = _make_omni_nft_config(routing, routing_weight_norm=norm, norm_adv_by_std=False, adv_clip_max=10.0)
     out = diffusion_algos.OmniNFTLoss.prepare_actor_batch(batch, scores, config)
 
-    # Row 0 (p0): only r0 active, centered adv = [1, 0, 0], video weights active = [1.0], audio = []
-    # Row 2 (p1): all active, centered adv = [1, 2, 3], video raw = 1*1 + 2*2 + 2*3 = 11, audio raw = 1*2 + 1*3 = 5
     video_raw = torch.tensor([1.0, -1.0, 11.0, -11.0])
     audio_raw = torch.tensor([0.0, 0.0, 5.0, -5.0])
     if norm == "none":
@@ -486,7 +476,6 @@ def test_routing_weight_norm_config_and_math(norm: str):
 
 
 def test_l2_routing_preserves_unit_modality_std_across_active_subsets():
-    """L2 routing keeps Std(A^mod) == 1.0 for independent unit-variance active rewards."""
     gen = torch.Generator().manual_seed(123)
     n_samples = 20000
     adv = torch.randn(n_samples, 4, generator=gen)
@@ -529,7 +518,6 @@ def test_preserve_components_rejects_streaming_reward():
 
 
 def test_unconditional_small_batch_keeps_exact_batch_std_across_steps():
-    """Unconditional OmniNFT runs with < 4 prompts keep exact batch_std (default-off parity)."""
     ema_state: dict[str, float] = {}
     uid = ["p0", "p0", "p1", "p1"]
     all_valid = torch.ones((4, 1), dtype=torch.bool)
@@ -565,7 +553,6 @@ def test_unconditional_small_batch_keeps_exact_batch_std_across_steps():
 
 
 def test_step0_zero_variance_does_not_poison_ema_and_dense_batch_uses_batch_std():
-    """Zero-std step-0 batch must not seed EMA=0; >=4 applicable prompts use batch_std while updating EMA."""
     ema_state: dict[str, float] = {}
     uid = ["p0", "p0", "p1", "p1"]
     valid_sparse = torch.tensor([[False], [False], [True], [True]], dtype=torch.bool)
@@ -583,7 +570,6 @@ def test_step0_zero_variance_does_not_poison_ema_and_dense_batch_uses_batch_std(
     torch.testing.assert_close(adv0, torch.zeros_like(adv0))
     assert "rare" not in ema_state
 
-    # Step 1 has real variance [0.0, 1.0] (std=0.5) -> must use 0.5, not 0.05!
     step1_scores = torch.tensor([[0.0], [0.0], [0.0], [1.0]])
     adv1 = diffusion_algos.OmniNFTLoss._compute_component_advantages(
         scores=step1_scores,
@@ -597,7 +583,6 @@ def test_step0_zero_variance_does_not_poison_ema_and_dense_batch_uses_batch_std(
     assert ema_state["rare"] == pytest.approx(0.5)
     torch.testing.assert_close(adv1[2:, 0], torch.tensor([-0.5, 0.5]) / (0.5 + 1e-4))
 
-    # Step 2 has 4 applicable prompts (out of 5) -> uses batch_std directly AND updates EMA.
     uid5 = [f"q{i // 2}" for i in range(10)]
     valid5 = torch.tensor([[False]] * 2 + [[True]] * 8, dtype=torch.bool)
     scores5 = torch.tensor([[0.0], [0.0], [0.0], [4.0], [0.0], [4.0], [0.0], [4.0], [0.0], [4.0]])
@@ -616,7 +601,6 @@ def test_step0_zero_variance_does_not_poison_ema_and_dense_batch_uses_batch_std(
 
 
 def test_per_group_std_unnormalized_all_inapplicable_prompt_and_nan_slot_safety():
-    """Verify global_std=False, norm_by_std=False, all-inapplicable rows, and NaN N/A slot isolation."""
     scores = torch.tensor([[0.0, 0.0], [0.0, 0.0], [1.0, 2.0], [3.0, 6.0]])
     valid_mask = torch.tensor([[False, False], [False, False], [True, True], [True, True]], dtype=torch.bool)
     uid = ["p0", "p0", "p1", "p1"]
@@ -627,7 +611,6 @@ def test_per_group_std_unnormalized_all_inapplicable_prompt_and_nan_slot_safety(
         assert torch.isfinite(adv).all()
         torch.testing.assert_close(adv[:2], torch.zeros(2, 2))
 
-    # Direct metric call with NaN inside an N/A slot must stay finite via torch.where.
     scores_with_nan = torch.tensor([[float("nan"), float("nan")], [float("nan"), 0.8]])
     mask_nan = torch.tensor([[False, False], [False, True]], dtype=torch.bool)
     metrics = compute_data_metrics_diffusion(
@@ -641,13 +624,11 @@ def test_per_group_std_unnormalized_all_inapplicable_prompt_and_nan_slot_safety(
 
 @pytest.mark.asyncio
 async def test_multi_worker_groups_and_early_return_applicable_omission():
-    """Disjoint worker groups merge applicable flags and omitted applicable defaults to True in metrics."""
     data = DataProto.from_dict(tensors={"responses": torch.zeros(2, 3, 2, 2, dtype=torch.uint8)})
     manager = object.__new__(OmniRewardLoopManager)
     manager._preserve_reward_components = True
     manager._reward_dispatch_batch_sizes = {}
     manager.config = OmegaConf.create({"reward": {"reward_functions": {"anchor": {}, "quality": {}}}})
-    # Group 1 (anchor): early-returns {"applicable": False} on row 0 and omits "applicable" on row 1.
     group_anchor = AsyncMock(
         return_value=[
             {"reward_score": 0.0, "reward_extra_info": {"reward/anchor/applicable": False}},
@@ -676,7 +657,6 @@ async def test_multi_worker_groups_and_early_return_applicable_omission():
     assert extra["critic/reward/anchor/applicable/mean"] == pytest.approx(0.5)
     assert extra["critic/reward/anchor/mean"] == pytest.approx(0.9)
 
-    # Explicit None for applicable must be rejected rather than coerced to True.
     bad_group = AsyncMock(
         return_value=[
             {"reward_score": 0.0, "reward_extra_info": {"reward/anchor/applicable": None, "reward/anchor": 0.5}},
@@ -692,7 +672,6 @@ async def test_multi_worker_groups_and_early_return_applicable_omission():
 
 
 def test_trainer_prepare_actor_batch_persists_ema_without_leaking_into_worker_batch():
-    """Both V1 and V0 _prepare_actor_batch persist EMA across steps and strip reward_std_ema before worker RPC."""
     from verl_omni.trainer.diffusion.diffusion_trainer_utils import _to_diffusion_worker_tensordict
     from verl_omni.trainer.diffusion.ray_diffusion_trainer import DirectPreferenceRayTrainer
     from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
@@ -752,18 +731,15 @@ def test_non_omni_nft_losses_reject_non_default_routing_weight_norm(loss_mode: s
     with pytest.raises(ValueError, match="routing_weight_norm.*only supported by the omni_nft loss"):
         loss_fn.validate_trainer_config(cfg)
 
-    # OmniNFT accepts l2 routing_weight_norm.
     diffusion_algos.get_diffusion_loss_fn("omni_nft").validate_trainer_config(cfg)
 
 
 def test_v0_validation_aligns_conditional_reward_columns_across_batches():
-    """Multi-batch V0 validation back-fills absent conditional keys and passes process_validation_metrics."""
     from verl.trainer.ppo.metric_utils import process_validation_metrics
 
     from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer
 
     accum: dict[str, list] = {"reward": []}
-    # Batch 0: anchor inapplicable everywhere -> reward/anchor omitted.
     accum["reward"].extend([0.4, 0.8])
     BaseRayDiffusionTrainer._extend_aligned_reward_extra_infos(
         accum,
@@ -774,7 +750,6 @@ def test_v0_validation_aligns_conditional_reward_columns_across_batches():
         },
         num_rows=2,
     )
-    # Batch 1: anchor applicable -> reward/anchor present, reason absent.
     accum["reward"].extend([0.6, 0.7])
     BaseRayDiffusionTrainer._extend_aligned_reward_extra_infos(
         accum,
@@ -794,12 +769,9 @@ def test_v0_validation_aligns_conditional_reward_columns_across_batches():
     assert val_metrics["ds"]["reward/anchor"]["mean@2"] == pytest.approx(0.7)
     assert val_metrics["ds"]["reward/anchor/applicable"]["mean@2"] == pytest.approx(0.5)
 
-    # Early-return conditional scorers omit reward/*/applicable on applicable batches;
-    # both back-fill and forward-fill across V0 and V1 must default absent applicable flags to True.
     from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
     for trainer_cls in (BaseRayDiffusionTrainer, PolicyGradientDiffusionTrainerV1):
-        # Forward-fill: batch 0 inapplicable, batch 1 omits applicable key.
         fwd: dict[str, list] = {"reward": [0.4, 0.8]}
         trainer_cls._extend_aligned_reward_extra_infos(
             fwd,
@@ -816,7 +788,6 @@ def test_v0_validation_aligns_conditional_reward_columns_across_batches():
         fwd_metrics = process_validation_metrics(["ds"] * 4, ["p0", "p0", "p1", "p1"], fwd)
         assert fwd_metrics["ds"]["reward/anchor/applicable"]["mean@2"] == pytest.approx(0.5)
 
-        # Back-fill: batch 0 omits applicable key, batch 1 inapplicable.
         bwd: dict[str, list] = {"reward": [0.6, 0.7]}
         trainer_cls._extend_aligned_reward_extra_infos(
             bwd,
@@ -832,3 +803,593 @@ def test_v0_validation_aligns_conditional_reward_columns_across_batches():
         assert bwd["reward/anchor/applicable"] == [True, True, False, False]
         bwd_metrics = process_validation_metrics(["ds"] * 4, ["p0", "p0", "p1", "p1"], bwd)
         assert bwd_metrics["ds"]["reward/anchor/applicable"]["mean@2"] == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_sub_reward_named_applicable_and_errors_not_misclassified():
+    from verl.trainer.ppo.metric_utils import process_validation_metrics
+
+    from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer
+    from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+
+    data = DataProto.from_dict(tensors={"responses": torch.zeros(2, 3, 2, 2, dtype=torch.uint8)})
+    manager = object.__new__(OmniRewardLoopManager)
+    manager._preserve_reward_components = True
+    manager._reward_dispatch_batch_sizes = {}
+    manager.config = OmegaConf.create({"reward": {"reward_functions": {"applicable": {}, "errors": {}}}})
+    compute = AsyncMock(
+        return_value=[
+            {
+                "reward_score": 0.0,
+                "reward_extra_info": {
+                    "reward/applicable/applicable": False,
+                    "reward/errors/applicable": False,
+                },
+            },
+            {
+                "reward_score": 0.6,
+                "reward_extra_info": {
+                    "reward/applicable": 0.2,
+                    "reward/applicable/applicable": True,
+                    "reward/errors": 0.4,
+                    "reward/errors/applicable": True,
+                },
+            },
+        ]
+    )
+    manager._reward_worker_groups = {"g": [SimpleNamespace(compute_score_batch=SimpleNamespace(remote=compute))]}
+
+    output = await manager._compute_named_model_scores(data)
+    assert output.non_tensor_batch["reward/applicable"].tolist() == [None, pytest.approx(0.2)]
+    assert output.non_tensor_batch["reward/errors"].tolist() == [None, pytest.approx(0.4)]
+
+    train_metrics = compute_reward_extra_metrics_diffusion(
+        {key: output.non_tensor_batch[key] for key in output.meta_info["reward_extra_keys"]}
+    )
+    assert train_metrics["critic/reward/applicable/mean"] == pytest.approx(0.2)
+    assert train_metrics["critic/reward/applicable/applicable/mean"] == pytest.approx(0.5)
+    assert train_metrics["critic/reward/errors/mean"] == pytest.approx(0.4)
+    assert "critic/reward/errors/count" not in train_metrics
+
+    for trainer_cls in (BaseRayDiffusionTrainer, PolicyGradientDiffusionTrainerV1):
+        accum: dict[str, list] = {"reward": [0.0]}
+        trainer_cls._extend_aligned_reward_extra_infos(
+            accum, {"reward/applicable/applicable": np.array([False], dtype=bool)}, num_rows=1
+        )
+        accum["reward"].extend([0.2])
+        trainer_cls._extend_aligned_reward_extra_infos(
+            accum,
+            {
+                "reward/applicable": np.array([0.2]),
+                "reward/applicable/applicable": np.array([True], dtype=bool),
+            },
+            num_rows=1,
+        )
+        assert accum["reward/applicable"] == [None, pytest.approx(0.2)]
+        val_metrics = process_validation_metrics(["ds", "ds"], ["p0", "p1"], accum)
+        assert val_metrics["ds"]["reward/applicable"]["mean@1"] == pytest.approx(0.2)
+
+
+@pytest.mark.asyncio
+async def test_sequence_diagnostic_omitted_on_inapplicable_sample_does_not_crash(monkeypatch):
+    import ray
+    from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
+
+    from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopWorker, _InternalARAgentLoopOutput
+    from verl_omni.agent_loop.diffusion_agent_loop import (
+        DiffusionAgentLoopManager,
+        DiffusionAgentLoopWorker,
+        _InternalDiffusionAgentLoopOutput,
+    )
+
+    res0 = {
+        "reward_score": 0.0,
+        "reward_extra_info": {"reward/anchor/applicable": False, "reward/combined": 0.0},
+    }
+    res1 = {
+        "reward_score": 0.9,
+        "reward_extra_info": {
+            "reward/anchor": 0.9,
+            "reward/anchor/applicable": True,
+            "reward/anchor/frame_scores": [0.8, 1.0],
+            "reward/combined": 0.9,
+        },
+    }
+
+    manager = object.__new__(OmniRewardLoopManager)
+    manager._preserve_reward_components = True
+    manager._reward_dispatch_batch_sizes = {}
+    manager.config = OmegaConf.create({"reward": {"reward_functions": {"anchor": {}}}})
+    compute = AsyncMock(return_value=[res0, res1])
+    manager._reward_worker_groups = {"all": [SimpleNamespace(compute_score_batch=SimpleNamespace(remote=compute))]}
+    data = DataProto.from_dict(tensors={"responses": torch.zeros(2, 3, 4, 4, dtype=torch.uint8)})
+    named_out = await manager._compute_named_model_scores(data)
+    assert named_out.non_tensor_batch["reward/anchor/frame_scores"].shape == (2,)
+    assert named_out.non_tensor_batch["reward/anchor/frame_scores"].tolist() == [None, [0.8, 1.0]]
+
+    legacy_mgr = object.__new__(OmniRewardLoopManager)
+    legacy_mgr.multi_reward_model_manager = SimpleNamespace(models={})
+    legacy_mgr.reward_model_manager = None
+    legacy_mgr.reward_manager_cls = MultiVisualRewardManager
+    legacy_mgr.reward_loop_workers = [SimpleNamespace(compute_score_batch=SimpleNamespace(remote=lambda _c: "ref"))]
+    monkeypatch.setattr(ray, "get", lambda _refs: [[res0, res1]])
+    legacy_out = legacy_mgr.compute_rm_score(data)
+    assert legacy_out.non_tensor_batch["reward/anchor/frame_scores"].tolist() == [None, [0.8, 1.0]]
+
+    worker = object.__new__(DiffusionAgentLoopWorker)
+    worker.max_prompt_embed_length = 8
+
+    def _diff_item(res: dict) -> _InternalDiffusionAgentLoopOutput:
+        return _InternalDiffusionAgentLoopOutput(
+            prompt_ids=torch.zeros(1, 4, dtype=torch.long),
+            response_diffusion_output=torch.zeros(1, 3, 4, 4, dtype=torch.uint8),
+            response_logprobs=None,
+            reward_score=res["reward_score"],
+            num_turns=1,
+            metrics=AgentLoopMetrics(),
+            extra_fields={"reward_extra_info": res["reward_extra_info"]},
+        )
+
+    post_dp = worker._postprocess([_diff_item(res0), _diff_item(res1)])
+    assert post_dp.non_tensor_batch["reward/anchor/frame_scores"].tolist() == [None, [0.8, 1.0]]
+
+    dp_w0 = worker._postprocess([_diff_item(res1), _diff_item(res1)])
+    dp_w1 = worker._postprocess([_diff_item(res0), _diff_item(res0)])
+
+    def _fake_worker(dp: DataProto) -> SimpleNamespace:
+        async def _remote(_chunk: DataProto) -> DataProto:
+            return dp
+
+        return SimpleNamespace(generate_sequences=SimpleNamespace(remote=_remote))
+
+    loop_mgr = object.__new__(DiffusionAgentLoopManager)
+    loop_mgr.agent_loop_workers = [_fake_worker(dp_w0), _fake_worker(dp_w1)]
+    prompts = DataProto.from_dict(tensors={"prompts": torch.zeros(4, 4, dtype=torch.long)})
+    concat_dp = await DiffusionAgentLoopManager.generate_sequences.__wrapped__(loop_mgr, prompts)
+    assert concat_dp.non_tensor_batch["reward/anchor/frame_scores"].tolist() == [
+        [0.8, 1.0],
+        [0.8, 1.0],
+        None,
+        None,
+    ]
+
+    comp_worker = object.__new__(CompositeAgentLoopWorker)
+    ar_dp = comp_worker._postprocess_ar(
+        [
+            _InternalARAgentLoopOutput(
+                prompt_ids=torch.zeros(1, 2, dtype=torch.long),
+                response_ids=torch.zeros(1, 2, dtype=torch.long),
+                response_mask=torch.ones(1, 2, dtype=torch.long),
+                refined_prompt="p",
+                input_ids=torch.zeros(1, 4, dtype=torch.long),
+                position_ids=torch.arange(4, dtype=torch.long).unsqueeze(0),
+                attention_mask=torch.ones(1, 4, dtype=torch.long),
+                ar_reward_score=res["reward_score"],
+                num_turns=1,
+                metrics=AgentLoopMetrics(),
+                extra_fields={"reward_extra_info": res["reward_extra_info"], "text_encoder_responses": "p"},
+            )
+            for res in (res0, res1)
+        ]
+    )
+    assert ar_dp.non_tensor_batch["reward/anchor/frame_scores"].tolist() == [None, [0.8, 1.0]]
+
+
+@pytest.mark.asyncio
+async def test_multi_worker_diffusion_and_composite_agent_loop_managers_align_conditional_rewards():
+    from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
+
+    from verl_omni.agent_loop.composite_agent_loop import (
+        CompositeAgentLoopManager,
+        CompositeAgentLoopWorker,
+        _InternalARAgentLoopOutput,
+    )
+    from verl_omni.agent_loop.diffusion_agent_loop import (
+        DiffusionAgentLoopManager,
+        DiffusionAgentLoopWorker,
+        _InternalDiffusionAgentLoopOutput,
+    )
+    from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
+        BaseRayDiffusionTrainer,
+        CompositePolicyGradientRayTrainer,
+    )
+
+    assert BaseRayDiffusionTrainer._builtin_agent_loop_manager(object()) is DiffusionAgentLoopManager
+    assert CompositePolicyGradientRayTrainer._builtin_agent_loop_manager(object()) is CompositeAgentLoopManager
+
+    diff_worker = object.__new__(DiffusionAgentLoopWorker)
+    diff_worker.max_prompt_embed_length = 8
+
+    def _diff_out(score: float, extra_info: dict) -> _InternalDiffusionAgentLoopOutput:
+        return _InternalDiffusionAgentLoopOutput(
+            prompt_ids=torch.zeros(1, 4, dtype=torch.long),
+            response_diffusion_output=torch.zeros(1, 3, 4, 4, dtype=torch.uint8),
+            response_logprobs=None,
+            reward_score=score,
+            num_turns=1,
+            metrics=AgentLoopMetrics(),
+            extra_fields={"reward_extra_info": extra_info},
+        )
+
+    def _fake_worker(result: object) -> SimpleNamespace:
+        async def _remote(_chunk: DataProto) -> object:
+            return result
+
+        return SimpleNamespace(generate_sequences=SimpleNamespace(remote=_remote))
+
+    dp_w0 = diff_worker._postprocess(
+        [
+            _diff_out(0.4, {"reward/quality": 0.4, "reward/anchor/applicable": False, "reward/combined": 0.4}),
+            _diff_out(0.8, {"reward/quality": 0.8, "reward/anchor/applicable": False, "reward/combined": 0.8}),
+        ]
+    )
+    dp_w1 = diff_worker._postprocess(
+        [
+            _diff_out(
+                1.4,
+                {
+                    "reward/quality": 0.5,
+                    "reward/anchor": 0.9,
+                    "reward/anchor/applicable": True,
+                    "reward/combined": 1.4,
+                },
+            ),
+            _diff_out(
+                1.1,
+                {
+                    "reward/quality": 0.6,
+                    "reward/anchor": 0.5,
+                    "reward/anchor/applicable": True,
+                    "reward/combined": 1.1,
+                },
+            ),
+        ]
+    )
+    mgr = object.__new__(DiffusionAgentLoopManager)
+    mgr.agent_loop_workers = [_fake_worker(dp_w0), _fake_worker(dp_w1)]
+    prompts = DataProto.from_dict(tensors={"prompts": torch.zeros(4, 4, dtype=torch.long)})
+    merged = await DiffusionAgentLoopManager.generate_sequences.__wrapped__(mgr, prompts)
+    assert merged.meta_info["reward_extra_keys"] == [
+        "reward/anchor",
+        "reward/anchor/applicable",
+        "reward/combined",
+        "reward/quality",
+    ]
+    assert merged.non_tensor_batch["reward/anchor"].tolist() == [None, None, pytest.approx(0.9), pytest.approx(0.5)]
+    assert merged.non_tensor_batch["reward/anchor/applicable"].tolist() == [False, False, True, True]
+
+    dp_b0 = diff_worker._postprocess([_diff_out(0.8, {"reward/anchor": 0.8, "reward/combined": 0.8})])
+    dp_b1 = diff_worker._postprocess([_diff_out(0.0, {"reward/anchor/applicable": False, "reward/combined": 0.0})])
+    mgr_b = object.__new__(DiffusionAgentLoopManager)
+    mgr_b.agent_loop_workers = [_fake_worker(dp_b0), _fake_worker(dp_b1)]
+    prompts_b = DataProto.from_dict(tensors={"prompts": torch.zeros(2, 4, dtype=torch.long)})
+    merged_b = await DiffusionAgentLoopManager.generate_sequences.__wrapped__(mgr_b, prompts_b)
+    assert merged_b.non_tensor_batch["reward/anchor"].tolist() == [pytest.approx(0.8), None]
+    assert merged_b.non_tensor_batch["reward/anchor/applicable"].tolist() == [True, False]
+
+    comp_worker = object.__new__(CompositeAgentLoopWorker)
+
+    def _ar_out(score: float, extra_info: dict) -> _InternalARAgentLoopOutput:
+        return _InternalARAgentLoopOutput(
+            prompt_ids=torch.zeros(1, 2, dtype=torch.long),
+            response_ids=torch.zeros(1, 2, dtype=torch.long),
+            response_mask=torch.ones(1, 2, dtype=torch.long),
+            refined_prompt="p",
+            input_ids=torch.zeros(1, 4, dtype=torch.long),
+            position_ids=torch.arange(4, dtype=torch.long).unsqueeze(0),
+            attention_mask=torch.ones(1, 4, dtype=torch.long),
+            ar_reward_score=score,
+            num_turns=1,
+            metrics=AgentLoopMetrics(),
+            extra_fields={"reward_extra_info": extra_info, "text_encoder_responses": "p"},
+        )
+
+    ar_w0 = comp_worker._postprocess_ar([_ar_out(0.8, {"reward/ar": 0.8, "reward/anchor": 0.8})])
+    ar_w1 = comp_worker._postprocess_ar([_ar_out(0.0, {"reward/ar": 0.0, "reward/anchor/applicable": False})])
+    comp_mgr = object.__new__(CompositeAgentLoopManager)
+    comp_mgr.agent_loop_workers = [_fake_worker((ar_w0, dp_b0)), _fake_worker((ar_w1, dp_b1))]
+    ar_batch, diff_batch = await CompositeAgentLoopManager.generate_sequences.__wrapped__(comp_mgr, prompts_b)
+    assert ar_batch.non_tensor_batch["reward/anchor"].tolist() == [pytest.approx(0.8), None]
+    assert ar_batch.non_tensor_batch["reward/anchor/applicable"].tolist() == [True, False]
+    assert diff_batch.non_tensor_batch["reward/anchor"].tolist() == [pytest.approx(0.8), None]
+    assert diff_batch.non_tensor_batch["reward/anchor/applicable"].tolist() == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_non_named_reward_loop_manager_handles_conditional_rewards_sync_and_async(monkeypatch):
+    import ray
+
+    out_app = {
+        "reward_score": 0.8,
+        "reward_extra_info": {"reward/speech": 0.8, "reward/speech/applicable": True, "reward/combined": 0.8},
+    }
+    out_app_omit = {
+        "reward_score": 0.8,
+        "reward_extra_info": {"reward/speech": 0.8, "reward/combined": 0.8},
+    }
+    out_na = {
+        "reward_score": 0.0,
+        "reward_extra_info": {"reward/speech/applicable": False, "reward/combined": 0.0},
+    }
+
+    lifecycle: list[str] = []
+    mgr = object.__new__(OmniRewardLoopManager)
+    mgr.multi_reward_model_manager = SimpleNamespace(models={})
+    mgr.reward_model_manager = SimpleNamespace(
+        wake_up=lambda: lifecycle.append("wake"),
+        sleep=lambda: lifecycle.append("sleep"),
+    )
+    mgr.reward_manager_cls = MultiVisualRewardManager
+    mgr.reward_loop_workers = [SimpleNamespace(compute_score_batch=SimpleNamespace(remote=lambda _c: "ref"))]
+    batch = DataProto.from_dict(tensors={"responses": torch.zeros(2, 3, 4, 4, dtype=torch.uint8)})
+
+    monkeypatch.setattr(ray, "get", lambda _refs: [[out_app, out_na]])
+    res_a = mgr.compute_rm_score(batch)
+    assert res_a.non_tensor_batch["reward/speech"].tolist() == [pytest.approx(0.8), None]
+    assert res_a.non_tensor_batch["reward/speech/applicable"].tolist() == [True, False]
+
+    monkeypatch.setattr(ray, "get", lambda _refs: [[out_na, out_app]])
+    res_b = mgr.compute_rm_score(batch)
+    assert "reward/speech" in res_b.meta_info["reward_extra_keys"]
+    assert res_b.non_tensor_batch["reward/speech"].tolist() == [None, pytest.approx(0.8)]
+    assert res_b.non_tensor_batch["reward/speech/applicable"].tolist() == [False, True]
+
+    monkeypatch.setattr(ray, "get", lambda _refs: [[out_na, out_app_omit]])
+    res_c = await mgr.async_compute_rm_score(batch)
+    assert res_c.non_tensor_batch["reward/speech"].tolist() == [None, pytest.approx(0.8)]
+    assert res_c.non_tensor_batch["reward/speech/applicable"].tolist() == [False, True]
+    assert lifecycle == ["wake", "sleep", "wake", "sleep", "wake", "sleep"]
+
+
+def test_routing_weight_norm_rejected_on_non_omni_nft_trainers_and_invalid_values() -> None:
+    from verl_omni.trainer.diffusion.ray_diffusion_trainer import PolicyGradientRayTrainer
+    from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+    from verl_omni.utils.misc.config import validate_config
+
+    cfg_dir = os.path.abspath("verl_omni/trainer/config")
+    unsupported_cases = [
+        ("policy_gradient", "flow_grpo", "l2", []),
+        ("policy_gradient", "dance_grpo", "l2", []),
+        ("policy_gradient", "flow_dppo", "l2", []),
+        ("policy_gradient", "grpo_guard", "l2", []),
+        ("policy_gradient", "omni_nft", "l2", []),
+        (
+            "composite_policy_gradient",
+            "dual_grpo",
+            "l1",
+            [
+                "actor_rollout_ref.model.train_ar=true",
+                "actor_rollout_ref.model.model_type=diffusion_composite_model",
+                "actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent",
+                "trainer.v1.sampler.drop_incomplete_groups=true",
+            ],
+        ),
+        (
+            "distillation",
+            "tdm",
+            "l2",
+            [
+                "algorithm.distillation_method=tdm",
+                "actor_rollout_ref.model.algorithm=tdm",
+                "actor_rollout_ref.model.lora_rank=8",
+                "actor_rollout_ref.model.policy_state_adapters=[default,fake]",
+                "trainer.n_gpus_per_node=4",
+                "data.train_batch_size=4",
+                "actor_rollout_ref.actor.ppo_mini_batch_size=4",
+                "actor_rollout_ref.rollout.n=1",
+                "actor_rollout_ref.rollout.pipeline.num_inference_steps=4",
+                "actor_rollout_ref.rollout.algo.sde_window_size=4",
+                "actor_rollout_ref.rollout.algo.sde_window_range=[0,4]",
+                "actor_rollout_ref.rollout.algo.noise_level=0.0",
+                "actor_rollout_ref.rollout.pipeline.guidance_scale=1.0",
+            ],
+        ),
+    ]
+    for trainer_type, loss_mode, norm, extra in unsupported_cases:
+        with initialize_config_dir(config_dir=cfg_dir, version_base=None):
+            cfg = compose(
+                config_name="diffusion_trainer",
+                overrides=[
+                    f"algorithm.trainer_type={trainer_type}",
+                    f"actor_rollout_ref.actor.diffusion_loss.loss_mode={loss_mode}",
+                    f"algorithm.routing_weight_norm={norm}",
+                    *extra,
+                ],
+            )
+        with pytest.raises(ValueError, match="routing_weight_norm.*only supported by the omni_nft loss"):
+            validate_config(cfg)
+        with pytest.raises(ValueError, match="routing_weight_norm.*only supported by the omni_nft loss"):
+            PolicyGradientDiffusionTrainerV1Sync(cfg)
+        with pytest.raises(ValueError, match="routing_weight_norm.*only supported by the omni_nft loss"):
+            PolicyGradientRayTrainer(cfg, None, {}, None)
+
+    for bad_norm in ("l3", "max", None):
+        bad_omni_cfg = OmegaConf.create(
+            {
+                "algorithm": {"trainer_type": "direct_preference", "routing_weight_norm": bad_norm},
+                "actor_rollout_ref": {
+                    "actor": {"diffusion_loss": {"loss_mode": "omni_nft"}},
+                    "model": {},
+                    "rollout": {"n": 2},
+                },
+            }
+        )
+        with pytest.raises(ValueError, match="Invalid routing_weight_norm"):
+            diffusion_algos.OmniNFTLoss.validate_trainer_config(bad_omni_cfg)
+
+    with initialize_config_dir(config_dir=cfg_dir, version_base=None):
+        valid_cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=[
+                "algorithm.trainer_type=direct_preference",
+                "actor_rollout_ref.actor.diffusion_loss.loss_mode=omni_nft",
+                "algorithm.routing_weight_norm=l2",
+            ],
+        )
+    validate_config(valid_cfg)
+    diffusion_algos.OmniNFTLoss.validate_trainer_config(valid_cfg)
+
+
+def test_composite_ar_conditional_rewards_unpack_extract_and_postprocess() -> None:
+    from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
+    from verl.trainer.ppo.metric_utils import process_validation_metrics
+
+    from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopWorker, _InternalARAgentLoopOutput
+    from verl_omni.trainer.diffusion.diffusion_trainer_utils import extract_reward
+    from verl_omni.trainer.diffusion.ray_diffusion_trainer import CompositePolicyGradientRayTrainer
+    from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+    from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+
+    ar_batch = DataProto.from_dict(
+        tensors={"rm_scores": torch.tensor([[0.9], [0.0]])},
+        non_tensors={
+            "reward_extra_info": np.array(
+                [
+                    {"reward/combined": 0.9, "reward/anchor": 0.9},
+                    {"reward/combined": 0.0, "reward/anchor/applicable": False},
+                ],
+                dtype=object,
+            )
+        },
+    )
+    PolicyGradientDiffusionTrainerV1._unpack_ar_reward_extra_info(ar_batch)
+    _, ar_extra = extract_reward(ar_batch)
+    accum: dict[str, list] = {"reward": [0.9, 0.0]}
+    PolicyGradientDiffusionTrainerV1._extend_aligned_reward_extra_infos(accum, ar_extra, num_rows=2)
+    assert accum["reward/anchor/applicable"] == [True, False]
+    val_metrics = process_validation_metrics(["ds", "ds"], ["p0", "p1"], accum)
+    assert val_metrics["ds"]["reward/anchor/applicable"]["mean@1"] == pytest.approx(0.5)
+
+    for trainer_cls in (CompositePolicyGradientRayTrainer, PolicyGradientDiffusionTrainerV1Sync):
+        trainer = object.__new__(trainer_cls)
+        batch_reward = DataProto.from_dict(
+            tensors={"rm_scores": torch.tensor([[0.4], [0.5], [1.0], [1.2]])},
+            non_tensors={
+                "reward/combined": np.array([0.4, 0.5, 1.0, 1.2], dtype=np.float32),
+                "reward/anchor": np.array([None, None, 0.6, 0.8], dtype=object),
+                "reward/anchor/applicable": np.array([False, False, True, True], dtype=bool),
+            },
+            meta_info={"reward_extra_keys": ["reward/combined", "reward/anchor", "reward/anchor/applicable"]},
+        )
+        ar_out = DataProto.from_dict(tensors={"responses": torch.zeros(2, 4, dtype=torch.long)})
+        trainer._extract_ar_reward_tensor(batch_reward, ar_out, avg_size=2)
+        assert ar_out.non_tensor_batch["reward/anchor"].tolist() == [None, pytest.approx(0.7)]
+        assert ar_out.non_tensor_batch["reward/anchor/applicable"].tolist() == [False, True]
+        assert ar_out.meta_info["reward_extra_keys"].count("reward/combined") == 1
+
+        batch_reward_ar = DataProto.from_dict(
+            tensors={"rm_scores": torch.tensor([[0.4], [0.5], [1.0], [1.2]])},
+            non_tensors={
+                "reward/combined": np.array([0.4, 0.5, 1.0, 1.2], dtype=np.float32),
+                "reward/ar": np.array([None, None, 0.6, 0.8], dtype=object),
+                "reward/ar/applicable": np.array([False, False, True, True], dtype=bool),
+            },
+            meta_info={"reward_extra_keys": ["reward/combined", "reward/ar", "reward/ar/applicable"]},
+        )
+        ar_cond = DataProto.from_dict(tensors={"responses": torch.zeros(2, 4, dtype=torch.long)})
+        trainer._extract_ar_reward_tensor(batch_reward_ar, ar_cond, avg_size=2)
+        torch.testing.assert_close(ar_cond.batch["rm_scores"], torch.tensor([[0.0], [0.7]]))
+        assert ar_cond.non_tensor_batch["reward/ar"].tolist() == [None, pytest.approx(0.7)]
+        assert ar_cond.non_tensor_batch["reward/ar/applicable"].tolist() == [False, True]
+
+    cworker = object.__new__(CompositeAgentLoopWorker)
+    cworker.reward_loop_worker_handles = [object()]
+    output_obj = SimpleNamespace(ar_reward_score=None)
+    ar_internal = SimpleNamespace(ar_reward_score=None, extra_fields={})
+    cworker._apply_ar_reward_from_diffusion_internals(
+        output_obj,
+        ar_internal,
+        [
+            SimpleNamespace(
+                extra_fields={"reward_extra_info": {"reward/combined": 0.4, "reward/anchor/applicable": False}}
+            ),
+            SimpleNamespace(
+                extra_fields={
+                    "reward_extra_info": {
+                        "reward/combined": 1.2,
+                        "reward/anchor": 0.8,
+                        "reward/anchor/applicable": True,
+                    }
+                }
+            ),
+        ],
+    )
+    assert output_obj.ar_reward_score == pytest.approx(0.8)
+    assert ar_internal.extra_fields["reward_extra_info"]["reward/anchor"] == pytest.approx(0.8)
+
+    ar_dp = cworker._postprocess_ar(
+        [
+            _InternalARAgentLoopOutput(
+                prompt_ids=torch.zeros(1, 2, dtype=torch.long),
+                response_ids=torch.zeros(1, 2, dtype=torch.long),
+                response_mask=torch.ones(1, 2, dtype=torch.long),
+                refined_prompt="p",
+                input_ids=torch.zeros(1, 4, dtype=torch.long),
+                position_ids=torch.arange(4, dtype=torch.long).unsqueeze(0),
+                attention_mask=torch.ones(1, 4, dtype=torch.long),
+                ar_reward_score=0.8,
+                num_turns=1,
+                metrics=AgentLoopMetrics(),
+                extra_fields={
+                    "reward_extra_info": {"reward/ar": 0.8, "reward/anchor": 0.8},
+                    "text_encoder_responses": "p",
+                },
+            ),
+            _InternalARAgentLoopOutput(
+                prompt_ids=torch.zeros(1, 2, dtype=torch.long),
+                response_ids=torch.zeros(1, 2, dtype=torch.long),
+                response_mask=torch.ones(1, 2, dtype=torch.long),
+                refined_prompt="p",
+                input_ids=torch.zeros(1, 4, dtype=torch.long),
+                position_ids=torch.arange(4, dtype=torch.long).unsqueeze(0),
+                attention_mask=torch.ones(1, 4, dtype=torch.long),
+                ar_reward_score=0.0,
+                num_turns=1,
+                metrics=AgentLoopMetrics(),
+                extra_fields={
+                    "reward_extra_info": {"reward/ar": 0.0, "reward/anchor/applicable": False},
+                    "text_encoder_responses": "p",
+                },
+            ),
+        ]
+    )
+    assert ar_dp.meta_info["reward_extra_keys"] == ["reward/anchor", "reward/anchor/applicable", "reward/ar"]
+    assert ar_dp.non_tensor_batch["reward/anchor"].tolist() == [pytest.approx(0.8), None]
+    assert ar_dp.non_tensor_batch["reward/anchor/applicable"].tolist() == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_fps_validation_rejects_object_bool_arrays_and_non_string_auto():
+    from verl_omni.reward_loop.reward_manager.multi import _validate_required_fps
+
+    frames = torch.zeros(4, 3, 4, 4, dtype=torch.uint8)
+    bad_inputs = [
+        np.array(True, dtype=object),
+        np.array([True], dtype=object),
+        np.array([np.array(True, dtype=object)], dtype=object),
+        np.array(["auto"]),
+        np.array(["auto", "auto"]),
+    ]
+    for bad_fps in bad_inputs:
+        with pytest.raises(ValueError, match="fps must be finite and positive"):
+            _validate_required_fps("av", bad_fps)
+        with pytest.raises(ValueError, match="fps must be finite and positive"):
+            resolve_video_reward_tensor(frames, {"fps": 24.0}, bad_fps)
+
+    obj_bool = np.array(True, dtype=object)
+    with pytest.raises(ArtifactContractError, match="fps='auto'"):
+        resolve_video_reward_tensor(frames, {"fps": obj_bool}, "auto")
+
+    model = SimpleNamespace(infer=AsyncMock(return_value=torch.zeros((1, 3))))
+    with pytest.raises(ArtifactContractError, match="fps='auto'"):
+        await videoalign.compute_score(
+            reward_model=model,
+            solution_image=frames,
+            ground_truth="a video",
+            extra_info={"fps": obj_bool},
+            fps="auto",
+        )
+    model.infer.assert_not_awaited()
+
+    _, resolved = resolve_video_reward_tensor(frames, {"fps": np.array(24.0, dtype=object)}, "auto")
+    assert resolved == pytest.approx(24.0)

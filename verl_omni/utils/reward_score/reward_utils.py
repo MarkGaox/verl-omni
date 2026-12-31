@@ -16,10 +16,11 @@
 
 import base64
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 from io import BytesIO
 from numbers import Real
+from typing import Any
 
 import numpy as np
 import torch
@@ -199,23 +200,99 @@ def image_tensor_to_pil(image: torch.Tensor, alpha_background: tuple[int, int, i
     return result.convert("RGB")
 
 
-def _is_bool_like(value: object) -> bool:
+def is_reward_applicable_key(key: str) -> bool:
+    """Return whether ``key`` is a ``reward/<name>/applicable`` flag, never ``reward/applicable``."""
+    return key.startswith("reward/") and key.endswith("/applicable") and len(key) > len("reward/") + len("/applicable")
+
+
+def is_reward_errors_key(key: str) -> bool:
+    """Return whether ``key`` is a ``reward/<name>/errors`` flag, never ``reward/errors``."""
+    return key.startswith("reward/") and key.endswith("/errors") and len(key) > len("reward/") + len("/errors")
+
+
+def to_reward_extra_column(values: Sequence[Any]) -> np.ndarray:
+    """Convert a per-sample reward-extra column to a 1-D array without failing on ragged sequences."""
+    if isinstance(values, np.ndarray) and values.ndim == 1:
+        return values.copy()
+    items = list(values)
+    try:
+        array = np.array(items)
+    except ValueError:
+        array = None
+    if array is not None and array.ndim == 1:
+        return array
+    object_array = np.empty(len(items), dtype=object)
+    for index, item in enumerate(items):
+        object_array[index] = item
+    return object_array
+
+
+def build_reward_extra_batch(
+    reward_extra_infos: Sequence[Mapping[str, Any]],
+    *,
+    sorted_keys: bool = False,
+) -> tuple[list[str], dict[str, np.ndarray]]:
+    """Union per-sample ``reward_extra_info`` mappings into aligned 1-D NumPy columns."""
+    keys = list(dict.fromkeys(key for info in reward_extra_infos for key in info))
+    if sorted_keys:
+        keys.sort()
+    columns: dict[str, np.ndarray] = {}
+    for key in keys:
+        default_val = True if is_reward_applicable_key(key) else None
+        columns[key] = to_reward_extra_column([info.get(key, default_val) for info in reward_extra_infos])
+    return keys, columns
+
+
+def is_scalar_reward_number(value: Any) -> bool:
+    """Return whether ``value`` is a non-boolean scalar number."""
+    return not isinstance(value, bool | np.bool_) and isinstance(value, int | float | np.number)
+
+
+def reduce_ar_trace_values(values: Sequence[Any], *, applicable_key: bool = False) -> Any:
+    """Reduce one AR trace's diffusion rollout diagnostic values into a single trace summary."""
+    items = [True if (applicable_key and value is None) else value for value in values]
+    observed = [value for value in items if value is not None]
+    if not observed:
+        return None
+    if all(is_scalar_reward_number(value) for value in observed):
+        return float(sum(float(value) for value in observed) / len(observed))
+    if all(isinstance(value, bool | np.bool_) for value in observed):
+        bools = [bool(value) for value in observed]
+        if all(value == bools[0] for value in bools):
+            return bools[0]
+        return float(sum(bools) / len(bools))
+    return observed[0]
+
+
+def is_bool_like(value: object) -> bool:
+    """Return whether ``value`` is a boolean scalar, bool tensor/array, or object array holding a bool."""
     if isinstance(value, bool | np.bool_):
         return True
-    if isinstance(value, np.ndarray) and value.dtype == np.bool_:
-        return True
-    return isinstance(value, torch.Tensor) and value.dtype == torch.bool
+    if isinstance(value, torch.Tensor):
+        return value.dtype == torch.bool
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.bool_:
+            return True
+        if value.dtype == object:
+            return any(item is not value and is_bool_like(item) for item in value.flat)
+    return False
 
 
-def _validate_positive_fps(fps: object) -> float:
-    if _is_bool_like(fps):
+def validate_positive_fps(fps: object) -> float:
+    """Validate and coerce an explicit video FPS to a finite positive float."""
+    if is_bool_like(fps):
         raise ValueError(f"Video reward fps must be finite and positive, got {fps!r}.")
+    raw_fps = fps
+    if isinstance(fps, np.ndarray):
+        if fps.size != 1:
+            raise ValueError(f"Video reward fps must be finite and positive, got {raw_fps!r}.")
+        fps = fps.item()
     try:
         numeric_fps = float(fps)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"Video reward fps must be finite and positive, got {fps!r}.") from exc
+        raise ValueError(f"Video reward fps must be finite and positive, got {raw_fps!r}.") from exc
     if not math.isfinite(numeric_fps) or numeric_fps <= 0:
-        raise ValueError(f"Video reward fps must be finite and positive, got {fps!r}.")
+        raise ValueError(f"Video reward fps must be finite and positive, got {raw_fps!r}.")
     return numeric_fps
 
 
@@ -228,7 +305,7 @@ def resolve_video_reward_tensor(
     from verl_omni.protocol.rollout_media import ArtifactContractError, select_artifact
 
     artifacts = extra_info.get("media_artifacts")
-    if fps == "auto":
+    if isinstance(fps, str) and fps == "auto":
         if artifacts is not None:
             artifact = select_artifact(
                 artifacts,
@@ -238,7 +315,7 @@ def resolve_video_reward_tensor(
             )
             artifact_fps = artifact.spec.fps
             try:
-                resolved_fps = _validate_positive_fps(artifact_fps)
+                resolved_fps = validate_positive_fps(artifact_fps)
             except ValueError as exc:
                 raise ArtifactContractError(
                     f"Video reward fps='auto' requires positive preview FPS, got {artifact_fps!r}"
@@ -246,7 +323,7 @@ def resolve_video_reward_tensor(
             return visual_reward_frames(solution_image, extra_info), resolved_fps
         fallback_fps = extra_info.get("fps")
         try:
-            resolved_fps = _validate_positive_fps(fallback_fps)
+            resolved_fps = validate_positive_fps(fallback_fps)
         except ValueError as exc:
             raise ArtifactContractError(
                 f"Video reward fps='auto' requires decoded video artifact FPS or extra_info['fps'], "
@@ -254,7 +331,7 @@ def resolve_video_reward_tensor(
             ) from exc
         return solution_image, resolved_fps
 
-    numeric_fps = _validate_positive_fps(fps)
+    numeric_fps = validate_positive_fps(fps)
     if artifacts is None:
         return solution_image, numeric_fps
 

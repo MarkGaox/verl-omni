@@ -41,6 +41,7 @@ from verl_omni.trainer.diffusion.distillation.tdm import (
     tdm_fake_score_loss,
     tdm_surrogate_loss,
 )
+from verl_omni.utils.misc.config import validate_routing_weight_norm
 from verl_omni.workers.config import DiffusionActorConfig
 
 logger = logging.getLogger(__name__)
@@ -61,14 +62,6 @@ def _format_available_keys(mapping: Any) -> str:
     except AttributeError:
         return f"<{type(mapping).__name__} has no keys()>"
     return "[" + ", ".join(keys) + "]"
-
-
-def _reject_unsupported_routing_weight_norm(config: Any) -> None:
-    """Reject non-default ``algorithm.routing_weight_norm`` on losses that do not use it."""
-    algorithm_cfg = getattr(config, "algorithm", None)
-    norm = getattr(algorithm_cfg, "routing_weight_norm", "none") if algorithm_cfg is not None else "none"
-    if norm not in (None, "none"):
-        raise ValueError(f"algorithm.routing_weight_norm={norm!r} is only supported by the omni_nft loss.")
 
 
 def _require_positive_std_dev_t(std_dev_t: torch.Tensor, loss_name: str) -> None:
@@ -101,7 +94,6 @@ class DiffusionLossFn(ABC):
     requires_whole_groups: bool = False
     # Whether the loss needs rollouts that share an initial seed; other losses refuse ``rollout.seed_group_size``.
     uses_seed_groups: bool = False
-    # Whether the loss consumes ``algorithm.routing_weight_norm`` (only OmniNFT).
     supports_routing_weight_norm: bool = False
 
     def validate_inputs(
@@ -179,8 +171,7 @@ class DiffusionLossFn(ABC):
         for key in ("train_timestep_range", "train_timestep_count"):
             if getattr(algorithm_cfg, key, None) is not None:
                 raise ValueError(f"algorithm.{key} is only used by the dgpo, awm and crd losses.")
-        if not cls.supports_routing_weight_norm:
-            _reject_unsupported_routing_weight_norm(config)
+        validate_routing_weight_norm(config, loss_supports_norm=cls.supports_routing_weight_norm)
 
 
 DIFFUSION_LOSS_REGISTRY: dict[str, DiffusionLossFn] = {}
@@ -1309,7 +1300,6 @@ class OmniNFTLoss(DiffusionNFTLoss):
         scores: torch.Tensor,
         groups: Mapping[Any, list[int]],
     ) -> torch.Tensor:
-        """Validate ``reward_valid_mask`` shape, bool dtype, and per-uid invariance."""
         if valid_mask.shape != scores.shape or valid_mask.dtype != torch.bool:
             raise ValueError(
                 f"OmniNFT reward_valid_mask must be bool with shape {tuple(scores.shape)}, "
@@ -1337,7 +1327,6 @@ class OmniNFTLoss(DiffusionNFTLoss):
         ema_decay: float,
         min_applicable_prompts_for_batch_std: int,
     ) -> torch.Tensor:
-        """Compute masked global std per component with EMA smoothing on sparse batches."""
         num_components = scores.shape[1]
         stds = torch.ones(num_components, device=scores.device, dtype=scores.dtype)
         for col in range(num_components):
@@ -1373,7 +1362,6 @@ class OmniNFTLoss(DiffusionNFTLoss):
         valid_mask: torch.Tensor | None,
         routing_weight_norm: str,
     ) -> torch.Tensor:
-        """Project component advantages to video/audio with optional per-sample weight normalization."""
         if routing_weight_norm == "none":
             if valid_mask is None:
                 return reward_advantages @ routing_matrix
@@ -1409,13 +1397,6 @@ class OmniNFTLoss(DiffusionNFTLoss):
         ema_decay: float = 0.9,
         min_applicable_prompts_for_batch_std: int = 4,
     ) -> torch.Tensor:
-        """Center each reward component by prompt group and optionally normalize it.
-
-        Use population standard deviation, either per group or across the full
-        batch. Normalize components before routing them to video/audio. When
-        ``valid_mask`` is provided, inapplicable entries are masked out of
-        global standard deviations and receive zero advantage.
-        """
         if scores.ndim != 2:
             raise ValueError(f"OmniNFT reward scores must have shape [B, K], got {tuple(scores.shape)}.")
         if scores.shape[1] == 0:
@@ -1559,7 +1540,6 @@ class OmniNFTLoss(DiffusionNFTLoss):
             raise ValueError("OmniNFT actor batch requires reward_names in meta_info.")
         reward_names = list(reward_names)
 
-        ema_state = std_ema_state if std_ema_state is not None else batch.meta_info.get("reward_std_ema")
         reward_advantages = cls._compute_component_advantages(
             scores=scores,
             uid=batch.non_tensor_batch["uid"],
@@ -1567,7 +1547,7 @@ class OmniNFTLoss(DiffusionNFTLoss):
             global_std=algorithm_cfg.global_std,
             valid_mask=valid_mask,
             reward_names=reward_names,
-            std_ema_state=ema_state,
+            std_ema_state=std_ema_state,
         )
         routing_matrix = cls._build_reward_routing_matrix(
             reward_names=reward_names,
@@ -1772,7 +1752,7 @@ class DGPOLoss(DiffusionLossFn):
         reference forward, complete groups from the v1 sampler, the unstaged NFT engine path, and training
         timesteps that fit the rollout schedule.
         """
-        _reject_unsupported_routing_weight_norm(config)
+        validate_routing_weight_norm(config, loss_supports_norm=False)
         actor_cfg = config.actor_rollout_ref.actor
         rollout_cfg = config.actor_rollout_ref.rollout
         n = int(rollout_cfg.n)
@@ -2034,7 +2014,7 @@ class AWMLoss(DiffusionLossFn):
         when this loss is selected. The staged NFT engine path expects a per-step ``reward_prob`` tensor that
         AWM does not produce.
         """
-        _reject_unsupported_routing_weight_norm(config)
+        validate_routing_weight_norm(config, loss_supports_norm=False)
         rollout_cfg = config.actor_rollout_ref.rollout
         problems = _old_adapter_config_problems(config, "awm", "AWM", "use diffusion_loss.ref_kl_coef")
         num_steps = OmegaConf.select(rollout_cfg, "pipeline.num_inference_steps", default=None)
@@ -2169,7 +2149,7 @@ class CRDLoss(DiffusionLossFn):
     @staticmethod
     def validate_trainer_config(config: Any) -> None:
         """Require whole groups, independent adapters and the V1 synchronous LoRA path."""
-        _reject_unsupported_routing_weight_norm(config)
+        validate_routing_weight_norm(config, loss_supports_norm=False)
         actor = config.actor_rollout_ref.actor
         model = config.actor_rollout_ref.model
         rollout = config.actor_rollout_ref.rollout
