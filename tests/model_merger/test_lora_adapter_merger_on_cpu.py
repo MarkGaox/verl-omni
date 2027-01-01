@@ -390,3 +390,90 @@ def test_legacy_export_keeps_metadata_configuration(api, case, normalized, repli
     assert weights.keys() == expected.keys()
     for key in expected:
         torch.testing.assert_close(weights[key], expected[key], rtol=0, atol=0)
+
+
+def test_export_preserves_mlp_moe_gen_prefix_and_reloads_cleanly(api, tmp_path):
+    class _DualPathwayBlock(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = torch.nn.ModuleDict(
+                {
+                    "to_q": torch.nn.Linear(8, 8, bias=False),
+                    "add_q_proj": torch.nn.Linear(8, 8, bias=False),
+                }
+            )
+            self.mlp = torch.nn.ModuleDict(
+                {
+                    "gate_proj": torch.nn.Linear(8, 8, bias=False),
+                    "up_proj": torch.nn.Linear(8, 8, bias=False),
+                    "down_proj": torch.nn.Linear(8, 8, bias=False),
+                }
+            )
+            self.mlp_moe_gen = torch.nn.ModuleDict(
+                {
+                    "gate_proj": torch.nn.Linear(8, 8, bias=False),
+                    "up_proj": torch.nn.Linear(8, 8, bias=False),
+                    "down_proj": torch.nn.Linear(8, 8, bias=False),
+                }
+            )
+
+    class _DualPathwayModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = torch.nn.ModuleList([_DualPathwayBlock()])
+
+    torch.manual_seed(7)
+    base = _DualPathwayModel()
+    targets = [
+        "add_q_proj",
+        "mlp_moe_gen.gate_proj",
+        "mlp_moe_gen.up_proj",
+        "mlp_moe_gen.down_proj",
+    ]
+    model = get_peft_model(deepcopy(base), LoraConfig(r=2, lora_alpha=4, target_modules=targets))
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "lora_B" in name:
+                param.normal_()
+
+    source, target = tmp_path / "actor", tmp_path / "export"
+    source.mkdir(parents=True)
+    (source / "fsdp_config.json").write_text(json.dumps({"FSDP_version": 2, "world_size": 1}))
+    (source / "lora_train_meta.json").write_text(json.dumps({"r": 2, "lora_alpha": 4}))
+    torch.save(
+        {key: value.clone() for key, value in model.state_dict().items() if "lora_" in key},
+        source / "model_world_size_1_rank_0.pt",
+    )
+
+    summary = api.export_fsdp_lora_adapter(source, target, "original/base")
+    config = json.loads((target / "adapter_config.json").read_text())
+    expected_targets = sorted(targets)
+    assert summary["target_modules"] == expected_targets
+    assert config["target_modules"] == expected_targets
+
+    restored = PeftModel.from_pretrained(deepcopy(base), target).eval()
+    model.eval()
+    assert type(restored.base_model.model.layers[0].self_attn["to_q"]) is torch.nn.Linear
+    assert type(restored.base_model.model.layers[0].mlp["gate_proj"]) is torch.nn.Linear
+    x = torch.randn(2, 8)
+    with torch.no_grad():
+        torch.testing.assert_close(
+            restored.base_model.model.layers[0].self_attn["add_q_proj"](x),
+            model.base_model.model.layers[0].self_attn["add_q_proj"](x),
+        )
+        torch.testing.assert_close(
+            restored.base_model.model.layers[0].mlp_moe_gen["gate_proj"](x),
+            model.base_model.model.layers[0].mlp_moe_gen["gate_proj"](x),
+        )
+
+    # Non-mlp_moe_gen MLP targets retain their unqualified leaf name for other model families.
+    other_rank = tmp_path / "other_rank.pt"
+    torch.save(
+        {
+            "layers.0.mlp.gate_proj.lora_A.default.weight": torch.ones(2, 4),
+            "layers.0.self_attn.add_q_proj.lora_A.default.weight": torch.ones(2, 4),
+        },
+        other_rank,
+    )
+    _, other_targets = _merge_fsdp_lora_tensors([other_rank])
+    assert other_targets == ["add_q_proj", "gate_proj"]

@@ -262,6 +262,13 @@ def _discover_fsdp_rank_paths(input_dir: Path, world_size: int) -> list[Path]:
     return rank_paths
 
 
+def _infer_lora_target_module(module_key: str) -> str:
+    target_parts = [part for part in module_key.split(".") if part != "base_layer"]
+    if len(target_parts) >= 2 and (target_parts[-1].isdigit() or target_parts[-2] == "mlp_moe_gen"):
+        return ".".join(target_parts[-2:])
+    return target_parts[-1]
+
+
 def _merge_fsdp_lora_tensors(
     rank_paths: list[Path], adapter_name: str = "default", *, strip_dit_prefix: bool = False
 ) -> tuple[OrderedDict[str, torch.Tensor], list[str]]:
@@ -292,8 +299,7 @@ def _merge_fsdp_lora_tensors(
 
         peft_key = _to_peft_lora_key(key, adapter_name, strip_dit_prefix=strip_dit_prefix)
         module_key = peft_key.rsplit(".lora_", maxsplit=1)[0]
-        target_parts = [part for part in module_key.split(".") if part != "base_layer"]
-        target_module = ".".join(target_parts[-2:]) if target_parts[-1].isdigit() else target_parts[-1]
+        target_module = _infer_lora_target_module(module_key)
         if peft_key in lora_params:
             raise ValueError(f"Duplicate LoRA adapter key after normalization: {peft_key}")
         lora_params[peft_key] = merged
